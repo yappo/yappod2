@@ -105,13 +105,15 @@ void YAP_V2_update_result_free(YAP_V2_UPDATE_RESULT *result) {
   memset(result, 0, sizeof(*result));
 }
 
-static int apply_operations(const char *index_dir,
-                            const YAP_V2_INGEST_OPERATION *operations,
-                            size_t operation_count, size_t operation_limit,
-                            YAP_V2_UPDATE_RESULT *result,
-                            char *error, size_t error_size,
-                            int writer_lock_held, int write_wal,
-                            uint64_t expected_target_generation) {
+typedef enum { APPLY_BUILD, APPLY_UPDATE, APPLY_REPLAY } APPLY_MODE;
+
+/* The caller owns the writer lock through recovery, publication and cleanup. */
+static int apply_locked(const char *index_dir,
+                        const YAP_V2_INGEST_OPERATION *operations,
+                        size_t operation_count, APPLY_MODE mode,
+                        YAP_V2_UPDATE_RESULT *result,
+                        char *error, size_t error_size,
+                        uint64_t expected_target_generation) {
   YAP_V2_CONFIG config; YAP_V2_MANIFEST manifest;
   YAP_V2_DOCUMENT_VIEW *documents = NULL; YAP_V2_PASSAGE_VIEW *passages = NULL;
   YAP_V2_BYTES_VIEW *tombstones = NULL; OPERATION_CHUNKS *chunks = NULL;
@@ -124,27 +126,14 @@ static int apply_operations(const char *index_dir,
   size_t document_index = 0U, passage_index = 0U, tombstone_index = 0U;
   size_t failed_slice = SIZE_MAX;
   uint64_t next_generation;
-  int status = YAP_V2_OK, published = 0, owns_writer_lock = 0;
-  int wal_active = expected_target_generation != 0U;
-  int preserve_wal = expected_target_generation != 0U;
-  YAP_V2_WRITER_LOCK writer_lock;
+  int status = YAP_V2_OK, published = 0;
+  int discard_new_wal_on_abort = 0;
+  size_t created_segments = 0U;
   YAP_V2_manifest_init(&manifest); YAP_V2_segment_plan_init(&plan);
-  YAP_V2_writer_lock_init(&writer_lock);
-  if (index_dir == NULL || operations == NULL || result == NULL || operation_count == 0U ||
-      operation_count > operation_limit) return YAP_V2_INVALID_ARGUMENT;
-  YAP_V2_update_result_init(result);
   if (join_path(config_path, sizeof(config_path), index_dir, "config.toml") != 0 ||
       join_path(manifest_path, sizeof(manifest_path), index_dir, "manifest.yap2") != 0 ||
       join_path(segments_path, sizeof(segments_path), index_dir, "segments") != 0) {
     set_error(error, error_size, "index path is too long"); return YAP_V2_OUT_OF_RANGE;
-  }
-  if (!writer_lock_held) {
-    status = YAP_V2_writer_lock_acquire(&writer_lock, index_dir);
-    if (status != YAP_V2_OK) {
-      set_error(error, error_size, "cannot acquire index writer lock");
-      goto done;
-    }
-    owns_writer_lock = 1;
   }
   status = validate_unique_ids(operations, operation_count);
   if (status != YAP_V2_OK) { set_error(error, error_size, "batch contains duplicate document IDs"); goto done; }
@@ -157,7 +146,7 @@ static int apply_operations(const char *index_dir,
     status = YAP_V2_OUT_OF_RANGE; set_error(error, error_size, "index generation or segment limit reached"); goto done;
   }
   next_generation = manifest.generation + 1U;
-  if (expected_target_generation != 0U &&
+  if (mode == APPLY_REPLAY &&
       next_generation != expected_target_generation) {
     status = YAP_V2_CONFLICT;
     set_error(error, error_size, "WAL generation does not follow current manifest");
@@ -241,20 +230,19 @@ static int apply_operations(const char *index_dir,
     goto done;
   }
   if (status != YAP_V2_OK) { set_error(error, error_size, "segment planning failed"); goto done; }
-  if (write_wal) {
+  if (mode == APPLY_UPDATE) {
     status = YAP_V2_update_wal_write(index_dir, manifest.generation,
                                      operations, operation_count);
     if (status != YAP_V2_OK) {
       set_error(error, error_size, "cannot persist update WAL");
       goto done;
     }
-    wal_active = 1;
     if (failpoint("after_wal_sync")) {
-      preserve_wal = 1;
       status = YAP_V2_IO_ERROR;
       set_error(error, error_size, "injected failure after WAL sync");
       goto done;
     }
+    discard_new_wal_on_abort = 1;
   }
 write_segments:
   failed_slice = SIZE_MAX;
@@ -266,11 +254,13 @@ write_segments:
   if (descriptors == NULL || segment_paths == NULL) { status = YAP_V2_ALLOCATION_FAILED; goto done; }
   for (i = 0U; status == YAP_V2_OK && i < plan.count; i++) {
     const char *segment_id;
-    if (snprintf(segment_paths[i], sizeof(segment_paths[i]), "%s/seg-%020llu-XXXXXX",
-                 segments_path, (unsigned long long)next_generation) < 0 ||
+    int written = snprintf(segment_paths[i], sizeof(segment_paths[i]), "%s/seg-%020llu-XXXXXX",
+                           segments_path, (unsigned long long)next_generation);
+    if (written < 0 || (size_t)written >= sizeof(segment_paths[i]) ||
         mkdtemp(segment_paths[i]) == NULL) {
       status = YAP_V2_IO_ERROR; set_error(error, error_size, "cannot create segment directory"); break;
     }
+    created_segments++;
     segment_id = strrchr(segment_paths[i], '/');
     segment_id = segment_id == NULL ? segment_paths[i] : segment_id + 1;
     status = YAP_V2_segment_slice_write(segment_paths[i], segment_id, next_generation, &config,
@@ -284,8 +274,8 @@ write_segments:
   }
   if (status == YAP_V2_SEGMENT_CAPACITY_EXCEEDED && failed_slice < plan.count &&
       plan.slices[failed_slice].count > 1U) {
-    for (i = 0U; i < plan.count; i++)
-      if (segment_paths[i][0] != '\0') cleanup_segment_dir(segment_paths[i]);
+    for (i = 0U; i < created_segments; i++) cleanup_segment_dir(segment_paths[i]);
+    created_segments = 0U;
     free(descriptors); free(segment_paths); descriptors = NULL; segment_paths = NULL;
     YAP_V2_segment_id_list_free(&result->segment_ids);
     YAP_V2_segment_id_list_init(&result->segment_ids);
@@ -308,71 +298,56 @@ write_segments:
     manifest.generation = next_generation;
   }
   if (status == YAP_V2_OK)
-    status = YAP_V2_manifest_publish_if_generation(manifest_path, next_generation - 1U, &manifest);
+    status = YAP_V2_manifest_publish_if_generation(manifest_path, next_generation - 1U, &manifest, &published);
   if (status != YAP_V2_OK) {
     set_error(error, error_size,
               status == YAP_V2_CONFLICT ? "generation changed during update" :
                                           "segment publish failed");
     goto done;
   }
-  published = 1;
   if (failpoint("after_manifest_publish_before_wal_clear")) {
-    preserve_wal = 1;
     status = YAP_V2_IO_ERROR;
     set_error(error, error_size,
               "injected failure after manifest publish before WAL clear");
     goto done;
   }
-  if (wal_active) {
+  if (mode != APPLY_BUILD) {
     status = YAP_V2_update_wal_clear(index_dir);
     if (status != YAP_V2_OK) {
-      preserve_wal = 1;
       set_error(error, error_size, "manifest published but WAL could not be cleared");
       goto done;
     }
-    wal_active = 0;
   }
   result->generation = next_generation; result->accepted = operation_count;
   result->upserts = document_count; result->deletes = tombstone_count;
 done:
-  if (!published && segment_paths != NULL)
-    for (i = 0U; i < plan.count; i++)
-      if (segment_paths[i][0] != '\0') cleanup_segment_dir(segment_paths[i]);
-  if (wal_active && !published && !preserve_wal)
-    (void)YAP_V2_update_wal_clear(index_dir);
+  if (!published) {
+    for (i = 0U; i < created_segments; i++) cleanup_segment_dir(segment_paths[i]);
+    if (discard_new_wal_on_abort) (void)YAP_V2_update_wal_clear(index_dir);
+  }
   if (status != YAP_V2_OK) YAP_V2_update_result_free(result);
   free(documents); free(passages); free(tombstones); free(vector_values);
   free(units); free(descriptors); free(segment_paths); YAP_V2_segment_plan_free(&plan);
   free_chunks(chunks, operation_count); YAP_V2_manifest_free(&manifest);
-  if (owns_writer_lock) YAP_V2_writer_lock_release(&writer_lock);
   return status;
 }
 
-int YAP_V2_update_recover(const char *index_dir, char *error,
+static int recover_locked(const char *index_dir, char *error,
                           size_t error_size) {
   YAP_V2_UPDATE_WAL wal;
   YAP_V2_UPDATE_RESULT result;
   YAP_V2_CONFIG config;
   YAP_V2_MANIFEST manifest;
-  YAP_V2_WRITER_LOCK writer_lock;
   char config_path[4096], manifest_path[4096], config_error[256];
   int status;
-  if (index_dir == NULL) return YAP_V2_INVALID_ARGUMENT;
-  if (!YAP_V2_update_wal_exists(index_dir)) return YAP_V2_OK;
   YAP_V2_update_wal_init(&wal);
   YAP_V2_update_result_init(&result);
   YAP_V2_manifest_init(&manifest);
-  YAP_V2_writer_lock_init(&writer_lock);
   if (join_path(config_path, sizeof(config_path), index_dir, "config.toml") != 0 ||
       join_path(manifest_path, sizeof(manifest_path), index_dir,
                 "manifest.yap2") != 0) {
     set_error(error, error_size, "index path is too long");
     return YAP_V2_OUT_OF_RANGE;
-  }
-  status = YAP_V2_writer_lock_acquire(&writer_lock, index_dir);
-  if (status != YAP_V2_OK) {
-    set_error(error, error_size, "cannot acquire index writer lock for WAL recovery");
-    return status;
   }
   status = YAP_V2_update_wal_load(index_dir, &wal);
   if (status == YAP_V2_NOT_FOUND) status = YAP_V2_OK;
@@ -392,7 +367,8 @@ int YAP_V2_update_recover(const char *index_dir, char *error,
     goto done;
   }
   if (manifest.generation == wal.target_generation) {
-    status = YAP_V2_update_wal_clear(index_dir);
+    status = sync_directory(index_dir);
+    if (status == YAP_V2_OK) status = YAP_V2_update_wal_clear(index_dir);
     if (status != YAP_V2_OK)
       set_error(error, error_size, "published update WAL could not be cleared");
     goto done;
@@ -403,33 +379,66 @@ int YAP_V2_update_recover(const char *index_dir, char *error,
               "update WAL generation conflicts with current manifest");
     goto done;
   }
-  status = apply_operations(index_dir, wal.operations, wal.operation_count,
-                            YAP_V2_UPDATE_MAX_OPERATIONS, &result, error,
-                            error_size, 1, 0, wal.target_generation);
+  status = apply_locked(index_dir, wal.operations, wal.operation_count, APPLY_REPLAY,
+                        &result, error, error_size, wal.target_generation);
 done:
   YAP_V2_update_result_free(&result);
   YAP_V2_manifest_free(&manifest);
   YAP_V2_update_wal_free(&wal);
-  YAP_V2_writer_lock_release(&writer_lock);
+  return status;
+}
+
+int YAP_V2_update_recover(const char *index_dir, char *error, size_t error_size) {
+  YAP_V2_WRITER_LOCK lock;
+  int status;
+  if (index_dir == NULL) return YAP_V2_INVALID_ARGUMENT;
+  if (!YAP_V2_update_wal_exists(index_dir)) return YAP_V2_OK;
+  YAP_V2_writer_lock_init(&lock);
+  status = YAP_V2_writer_lock_acquire(&lock, index_dir);
+  if (status != YAP_V2_OK) {
+    set_error(error, error_size, "cannot acquire index writer lock for WAL recovery");
+    return status;
+  }
+  status = recover_locked(index_dir, error, error_size);
+  YAP_V2_writer_lock_release(&lock);
+  return status;
+}
+
+static int apply_new_batch(const char *index_dir, const YAP_V2_INGEST_OPERATION *operations,
+                           size_t count, APPLY_MODE mode, YAP_V2_UPDATE_RESULT *result,
+                           char *error, size_t error_size) {
+  YAP_V2_WRITER_LOCK lock;
+  size_t limit = mode == APPLY_BUILD ? YAP_V2_BUILD_BATCH_OPERATIONS : YAP_V2_UPDATE_MAX_OPERATIONS;
+  int status;
+  if (index_dir == NULL || operations == NULL || result == NULL || count == 0U || count > limit)
+    return YAP_V2_INVALID_ARGUMENT;
+  YAP_V2_update_result_init(result);
+  YAP_V2_writer_lock_init(&lock);
+  status = YAP_V2_writer_lock_acquire(&lock, index_dir);
+  if (status != YAP_V2_OK) {
+    set_error(error, error_size, status == YAP_V2_OUT_OF_RANGE ? "index path is too long" :
+              "cannot acquire index writer lock");
+    return status;
+  }
+  if (mode == APPLY_UPDATE) status = recover_locked(index_dir, error, error_size);
+  if (status == YAP_V2_OK)
+    status = apply_locked(index_dir, operations, count, mode, result, error, error_size, 0U);
+  YAP_V2_writer_lock_release(&lock);
   return status;
 }
 
 int YAP_V2_update_apply(const char *index_dir, const YAP_V2_INGEST_OPERATION *operations,
                         size_t operation_count, YAP_V2_UPDATE_RESULT *result,
                         char *error, size_t error_size) {
-  int status = YAP_V2_update_recover(index_dir, error, error_size);
-  if (status != YAP_V2_OK) return status;
-  return apply_operations(index_dir, operations, operation_count,
-                          YAP_V2_UPDATE_MAX_OPERATIONS, result, error,
-                          error_size, 0, 1, 0U);
+  return apply_new_batch(index_dir, operations, operation_count, APPLY_UPDATE, result,
+                         error, error_size);
 }
 
 int YAP_V2_build_apply(const char *index_dir, const YAP_V2_INGEST_OPERATION *operations,
                        size_t operation_count, YAP_V2_UPDATE_RESULT *result,
                        char *error, size_t error_size) {
-  return apply_operations(index_dir, operations, operation_count,
-                          YAP_V2_BUILD_BATCH_OPERATIONS, result, error,
-                          error_size, 0, 0, 0U);
+  return apply_new_batch(index_dir, operations, operation_count, APPLY_BUILD, result,
+                         error, error_size);
 }
 
 void YAP_V2_update_operations_free(YAP_V2_INGEST_OPERATION *operations,
