@@ -132,6 +132,7 @@ set(YAPPOD_SERVER_SOURCES
   ${SRC_DIR}/server/yappo_core_http_v2.c
   ${SRC_DIR}/server/yappo_core_reactor_v2.c
   ${SRC_DIR}/server/yappo_executor_v2.c
+  ${SRC_DIR}/server/yappo_search_generation_v2.c
   ${SRC_DIR}/server/yappo_http_v2.c
 )
 
@@ -535,7 +536,7 @@ if(YAPPOD_TESTS_NODAEMON)
     http_v2_runtime
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/http_v2_runtime_test.c
     LABEL standalone
-    LIBRARIES yappod_server
+    LIBRARIES yappod_server yappod_query
   )
   target_link_libraries(http_v2_runtime_test PRIVATE yappod::yyjson)
   add_yappod_cmocka_test(

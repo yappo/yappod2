@@ -11,7 +11,7 @@
 #include <yyjson.h>
 
 #include "config/yappo_config_v2.h"
-#include "storage/yappo_manifest_v2.h"
+#include "server/yappo_search_generation_v2.h"
 #include "query/yappo_query_v2.h"
 #include "query/yappo_retrieve_v2.h"
 #include "query/yappo_snippet_v2.h"
@@ -20,7 +20,6 @@
 
 #define YAP_V2_CURSOR_MAX_OFFSET 10000U
 #define YAP_V2_HTTP_SNIPPET_GRAPHEMES 180U
-#define YAP_V2_ANN_MAX_DELTA_SEGMENTS 8U
 
 typedef struct { const char *key; size_t key_len; yyjson_val *value; } JSON_PAIR;
 
@@ -68,56 +67,11 @@ static yyjson_mut_val *canonical_json_copy(yyjson_mut_doc *doc, yyjson_val *valu
 }
 
 typedef struct {
-  pthread_mutex_t references_lock;
-  size_t references;
-  YAP_V2_SNAPSHOT_MANAGER manager;
-} HTTP_MANAGER_RESOURCE;
-
-typedef struct {
-  pthread_mutex_t references_lock;
-  size_t references;
-  YAP_V2_LEXICAL_SEGMENT lexical;
-  YAP_V2_VECTOR_SEGMENT vectors;
-  YAP_V2_ANN_SEGMENT ann;
-  YAP_V2_METADATA_INDEX metadata;
-  int has_lexical;
-  int has_vector;
-  int has_metadata;
-} HTTP_SEGMENT_RESOURCE;
-
-typedef struct {
-  pthread_mutex_t references_lock;
-  size_t references;
-  YAP_V2_ANN_CORPUS corpus;
-} HTTP_ANN_RESOURCE;
-
-typedef struct {
-  pthread_mutex_t references_lock;
-  size_t references;
-  int references_initialized;
-  YAP_V2_CONFIG config;
-  YAP_V2_MANIFEST manifest;
-  HTTP_MANAGER_RESOURCE *manager_resource;
-  YAP_V2_SEARCH_SNAPSHOT *snapshot;
-  YAP_V2_QUERY_SEGMENT *query;
-  HTTP_SEGMENT_RESOURCE **segments;
-  YAP_V2_QUERY_CORPUS_STATS corpus_stats;
-  HTTP_ANN_RESOURCE *ann_resource;
-  YAP_V2_ANN_QUERY_PLAN ann_plan;
-  pthread_mutex_t ann_stats_lock;
-  YAP_V2_QUERY_STATS ann_stats;
-  uint64_t ann_rebuilds;
-  uint64_t ann_rebuild_failures;
-  int ann_stats_initialized;
-  size_t count;
-} HTTP_RUNTIME;
-
-typedef struct {
   pthread_mutex_t lock;
   pthread_mutex_t update_lock;
   pthread_mutex_t ann_maintenance_lock;
   char *index_dir;
-  HTTP_RUNTIME *current;
+  YAP_V2_GENERATION_STORE *generations;
   uint64_t ingest_microbatches;
   uint64_t ingest_requests;
   uint64_t ingest_operations;
@@ -129,625 +83,8 @@ typedef struct {
   uint64_t maintenance_foreground_deferrals;
 } HTTP_RUNTIME_STATE;
 
-static int path_join(char *out, size_t capacity, const char *a, const char *b) {
-  int written = snprintf(out, capacity, "%s/%s", a, b);
-  return written < 0 || (size_t)written >= capacity ? -1 : 0;
-}
-
 static uint64_t saturated_add_u64(uint64_t left, uint64_t right) {
   return UINT64_MAX - left < right ? UINT64_MAX : left + right;
-}
-
-static void runtime_record_ann_stats(HTTP_RUNTIME *runtime,
-                                     const YAP_V2_QUERY_STATS *stats) {
-  if (runtime == NULL || stats == NULL || !runtime->ann_stats_initialized) return;
-  pthread_mutex_lock(&runtime->ann_stats_lock);
-  runtime->ann_stats.base_search_calls = saturated_add_u64(
-    runtime->ann_stats.base_search_calls, stats->base_search_calls);
-  runtime->ann_stats.delta_search_calls = saturated_add_u64(
-    runtime->ann_stats.delta_search_calls, stats->delta_search_calls);
-  runtime->ann_stats.retry_search_calls = saturated_add_u64(
-    runtime->ann_stats.retry_search_calls, stats->retry_search_calls);
-  runtime->ann_stats.candidates_examined = saturated_add_u64(
-    runtime->ann_stats.candidates_examined, stats->candidates_examined);
-  runtime->ann_stats.candidates_rejected = saturated_add_u64(
-    runtime->ann_stats.candidates_rejected, stats->candidates_rejected);
-  pthread_mutex_unlock(&runtime->ann_stats_lock);
-}
-
-static const YAP_V2_COMPONENT_DESCRIPTOR *component(const YAP_V2_SEGMENT_DESCRIPTOR *segment,
-                                                     uint32_t type) {
-  size_t i;
-  for (i = 0U; i < segment->component_count; i++)
-    if (segment->components[i].file_type == type) return &segment->components[i];
-  return NULL;
-}
-
-static void manager_resource_retain(HTTP_MANAGER_RESOURCE *resource) {
-  if (resource == NULL) return;
-  pthread_mutex_lock(&resource->references_lock);
-  resource->references++;
-  pthread_mutex_unlock(&resource->references_lock);
-}
-
-static void manager_resource_release(HTTP_MANAGER_RESOURCE *resource) {
-  int destroy = 0;
-  if (resource == NULL) return;
-  pthread_mutex_lock(&resource->references_lock);
-  if (resource->references > 0U) {
-    resource->references--;
-    destroy = resource->references == 0U;
-  }
-  pthread_mutex_unlock(&resource->references_lock);
-  if (destroy) {
-    YAP_V2_snapshot_manager_close(&resource->manager);
-    pthread_mutex_destroy(&resource->references_lock);
-    free(resource);
-  }
-}
-
-static int manager_resource_open(const char *index_dir,
-                                 const char *manifest_path,
-                                 const YAP_V2_CONFIG *config,
-                                 HTTP_MANAGER_RESOURCE **output) {
-  HTTP_MANAGER_RESOURCE *resource;
-  int status;
-  resource = calloc(1U, sizeof(*resource));
-  if (resource == NULL) return YAP_V2_ALLOCATION_FAILED;
-  if (pthread_mutex_init(&resource->references_lock, NULL) != 0) {
-    free(resource);
-    return YAP_V2_IO_ERROR;
-  }
-  resource->references = 1U;
-  YAP_V2_snapshot_manager_init(&resource->manager);
-  status = YAP_V2_snapshot_manager_open(&resource->manager, index_dir,
-                                        manifest_path, config);
-  if (status != YAP_V2_OK) {
-    pthread_mutex_destroy(&resource->references_lock);
-    free(resource);
-    return status;
-  }
-  *output = resource;
-  return YAP_V2_OK;
-}
-
-static void ann_resource_retain(HTTP_ANN_RESOURCE *resource) {
-  if (resource == NULL) return;
-  pthread_mutex_lock(&resource->references_lock);
-  resource->references++;
-  pthread_mutex_unlock(&resource->references_lock);
-}
-
-static void ann_resource_release(HTTP_ANN_RESOURCE *resource) {
-  int destroy = 0;
-  if (resource == NULL) return;
-  pthread_mutex_lock(&resource->references_lock);
-  if (resource->references > 0U) {
-    resource->references--;
-    destroy = resource->references == 0U;
-  }
-  pthread_mutex_unlock(&resource->references_lock);
-  if (destroy) {
-    YAP_V2_ann_corpus_free(&resource->corpus);
-    pthread_mutex_destroy(&resource->references_lock);
-    free(resource);
-  }
-}
-
-static int ann_resource_create(HTTP_ANN_RESOURCE **output) {
-  HTTP_ANN_RESOURCE *resource = calloc(1U, sizeof(*resource));
-  if (resource == NULL) return YAP_V2_ALLOCATION_FAILED;
-  if (pthread_mutex_init(&resource->references_lock, NULL) != 0) {
-    free(resource);
-    return YAP_V2_IO_ERROR;
-  }
-  resource->references = 1U;
-  YAP_V2_ann_corpus_init(&resource->corpus);
-  *output = resource;
-  return YAP_V2_OK;
-}
-
-static void runtime_segment_close(YAP_V2_LEXICAL_SEGMENT *lexical,
-                                  YAP_V2_VECTOR_SEGMENT *vectors,
-                                  YAP_V2_ANN_SEGMENT *ann,
-                                  YAP_V2_METADATA_INDEX *metadata) {
-  YAP_V2_ann_segment_close(ann);
-  YAP_V2_vector_segment_close(vectors);
-  YAP_V2_lexical_segment_close(lexical);
-  YAP_V2_metadata_index_free(metadata);
-}
-
-static void segment_resource_retain(HTTP_SEGMENT_RESOURCE *resource) {
-  if (resource == NULL) return;
-  pthread_mutex_lock(&resource->references_lock);
-  resource->references++;
-  pthread_mutex_unlock(&resource->references_lock);
-}
-
-static void segment_resource_release(HTTP_SEGMENT_RESOURCE *resource) {
-  int destroy = 0;
-  if (resource == NULL) return;
-  pthread_mutex_lock(&resource->references_lock);
-  if (resource->references > 0U) {
-    resource->references--;
-    destroy = resource->references == 0U;
-  }
-  pthread_mutex_unlock(&resource->references_lock);
-  if (destroy) {
-    runtime_segment_close(&resource->lexical, &resource->vectors,
-                          &resource->ann, &resource->metadata);
-    pthread_mutex_destroy(&resource->references_lock);
-    free(resource);
-  }
-}
-
-static void segment_resource_bind(HTTP_SEGMENT_RESOURCE *resource,
-                                  YAP_V2_QUERY_SEGMENT *query) {
-  memset(query, 0, sizeof(*query));
-  if (resource->has_lexical) query->lexical = &resource->lexical;
-  if (resource->has_vector) query->vector = &resource->ann;
-  if (resource->has_metadata) query->metadata = &resource->metadata;
-}
-
-static int runtime_segment_open(
-  const char *index_dir, const YAP_V2_CONFIG *config,
-  const YAP_V2_SEGMENT_DESCRIPTOR *descriptor,
-  YAP_V2_QUERY_SEGMENT *query, YAP_V2_LEXICAL_SEGMENT *lexical,
-  YAP_V2_VECTOR_SEGMENT *vectors, YAP_V2_ANN_SEGMENT *ann,
-  YAP_V2_METADATA_INDEX *metadata) {
-  const YAP_V2_COMPONENT_DESCRIPTOR *ann_file;
-  char segment_dir[4096], file_path[4096];
-  int written;
-  int status = YAP_V2_OK;
-  memset(query, 0, sizeof(*query));
-  YAP_V2_lexical_segment_init(lexical);
-  YAP_V2_vector_segment_init(vectors);
-  YAP_V2_ann_segment_init(ann);
-  YAP_V2_metadata_index_init(metadata);
-  written = snprintf(segment_dir, sizeof(segment_dir), "%s/segments/%s",
-                     index_dir, descriptor->id);
-  if (written < 0 || (size_t)written >= sizeof(segment_dir))
-    return YAP_V2_INVALID_ARGUMENT;
-  if (component(descriptor, YAP_V2_FILE_TERMS) != NULL) {
-    status = YAP_V2_lexical_segment_open(segment_dir, 0U, lexical);
-    if (status != YAP_V2_OK) return status;
-    query->lexical = lexical;
-  }
-  if (component(descriptor, YAP_V2_FILE_VECTORS) != NULL) {
-    if (path_join(file_path, sizeof(file_path), segment_dir, "vectors.yap2") != 0)
-      return YAP_V2_INVALID_ARGUMENT;
-    status = YAP_V2_vector_segment_open(file_path, 0U, config, vectors, NULL);
-    if (status != YAP_V2_OK) return status;
-    ann->vectors = vectors;
-    ann_file = component(descriptor, YAP_V2_FILE_ANN);
-    if (ann_file != NULL) {
-      if (path_join(file_path, sizeof(file_path), segment_dir, ann_file->name) != 0)
-        return YAP_V2_INVALID_ARGUMENT;
-      status = YAP_V2_ann_view(file_path, vectors, 64U, ann, NULL);
-      if (status != YAP_ANN_OK) return YAP_V2_CONFLICT;
-    }
-    query->vector = ann;
-  }
-  if (component(descriptor, YAP_V2_FILE_METADATA) != NULL) {
-    if (path_join(file_path, sizeof(file_path), segment_dir, "metadata.yap2") != 0)
-      return YAP_V2_INVALID_ARGUMENT;
-    status = YAP_V2_metadata_read(file_path, 0U, config, metadata, NULL);
-    if (status != YAP_V2_OK) return status;
-    query->metadata = metadata;
-  }
-  return YAP_V2_OK;
-}
-
-static int segment_resource_open(
-    const char *index_dir, const YAP_V2_CONFIG *config,
-    const YAP_V2_SEGMENT_DESCRIPTOR *descriptor,
-    HTTP_SEGMENT_RESOURCE **output) {
-  HTTP_SEGMENT_RESOURCE *resource;
-  YAP_V2_QUERY_SEGMENT query;
-  int status;
-  resource = calloc(1U, sizeof(*resource));
-  if (resource == NULL) return YAP_V2_ALLOCATION_FAILED;
-  if (pthread_mutex_init(&resource->references_lock, NULL) != 0) {
-    free(resource);
-    return YAP_V2_IO_ERROR;
-  }
-  resource->references = 1U;
-  status = runtime_segment_open(
-    index_dir, config, descriptor, &query, &resource->lexical,
-    &resource->vectors, &resource->ann, &resource->metadata);
-  if (status != YAP_V2_OK) {
-    runtime_segment_close(&resource->lexical, &resource->vectors,
-                          &resource->ann, &resource->metadata);
-    pthread_mutex_destroy(&resource->references_lock);
-    free(resource);
-    return status;
-  }
-  resource->has_lexical = query.lexical != NULL;
-  resource->has_vector = query.vector != NULL;
-  resource->has_metadata = query.metadata != NULL;
-  *output = resource;
-  return YAP_V2_OK;
-}
-
-static int runtime_ann_views(const HTTP_RUNTIME *runtime,
-                             YAP_V2_ANN_SEGMENT **output) {
-  YAP_V2_ANN_SEGMENT *views;
-  size_t i;
-  if (runtime == NULL || output == NULL || runtime->count == 0U)
-    return YAP_V2_INVALID_ARGUMENT;
-  *output = NULL;
-  views = calloc(runtime->count, sizeof(*views));
-  if (views == NULL) return YAP_V2_ALLOCATION_FAILED;
-  for (i = 0U; i < runtime->count; i++) {
-    if (runtime->segments[i] == NULL) {
-      free(views);
-      return YAP_V2_CONFLICT;
-    }
-    views[i] = runtime->segments[i]->ann;
-    views[i].vectors = runtime->segments[i]->has_vector ?
-                       &runtime->segments[i]->vectors : NULL;
-  }
-  *output = views;
-  return YAP_V2_OK;
-}
-
-static int runtime_build_ann_corpus(const HTTP_RUNTIME *runtime,
-                                    YAP_V2_ANN_CORPUS *corpus) {
-  YAP_V2_ANN_SEGMENT *views = NULL;
-  int status;
-  status = runtime_ann_views(runtime, &views);
-  if (status != YAP_V2_OK) return status;
-  status = YAP_V2_ann_corpus_build(&runtime->manifest, runtime->snapshot,
-                                   views, runtime->count, corpus);
-  free(views);
-  return status;
-}
-
-static void runtime_close(HTTP_RUNTIME *runtime) {
-  size_t i;
-  if (runtime == NULL) return;
-  if (runtime->segments != NULL)
-    for (i = 0U; i < runtime->count; i++)
-      segment_resource_release(runtime->segments[i]);
-  free(runtime->segments);
-  free(runtime->query);
-  YAP_V2_ann_query_plan_free(&runtime->ann_plan);
-  ann_resource_release(runtime->ann_resource);
-  if (runtime->snapshot != NULL) YAP_V2_snapshot_release(runtime->snapshot);
-  manager_resource_release(runtime->manager_resource);
-  YAP_V2_manifest_free(&runtime->manifest);
-  if (runtime->ann_stats_initialized) pthread_mutex_destroy(&runtime->ann_stats_lock);
-  if (runtime->references_initialized)
-    pthread_mutex_destroy(&runtime->references_lock);
-  memset(runtime, 0, sizeof(*runtime));
-}
-
-static int runtime_enable_references(HTTP_RUNTIME *runtime) {
-  if (runtime == NULL || runtime->references_initialized)
-    return YAP_V2_INVALID_ARGUMENT;
-  if (pthread_mutex_init(&runtime->references_lock, NULL) != 0)
-    return YAP_V2_IO_ERROR;
-  runtime->references = 1U;
-  runtime->references_initialized = 1;
-  return YAP_V2_OK;
-}
-
-static void runtime_retain(HTTP_RUNTIME *runtime) {
-  if (runtime == NULL || !runtime->references_initialized) return;
-  pthread_mutex_lock(&runtime->references_lock);
-  runtime->references++;
-  pthread_mutex_unlock(&runtime->references_lock);
-}
-
-static void runtime_release(HTTP_RUNTIME *runtime) {
-  int destroy = 0;
-  if (runtime == NULL || !runtime->references_initialized) return;
-  pthread_mutex_lock(&runtime->references_lock);
-  if (runtime->references > 0U) {
-    runtime->references--;
-    destroy = runtime->references == 0U;
-  }
-  pthread_mutex_unlock(&runtime->references_lock);
-  if (destroy) {
-    runtime_close(runtime);
-    free(runtime);
-  }
-}
-
-static int runtime_open_once(HTTP_RUNTIME *runtime, const char *index_dir) {
-  char config_path[4096], manifest_path[4096];
-  char error[256]; size_t i; int status;
-  memset(runtime, 0, sizeof(*runtime));
-  YAP_V2_ann_query_plan_init(&runtime->ann_plan);
-  if (pthread_mutex_init(&runtime->ann_stats_lock, NULL) != 0) return YAP_V2_IO_ERROR;
-  runtime->ann_stats_initialized = 1;
-  YAP_V2_manifest_init(&runtime->manifest);
-  if (path_join(config_path, sizeof(config_path), index_dir, "config.toml") != 0 ||
-      path_join(manifest_path, sizeof(manifest_path), index_dir, "manifest.yap2") != 0)
-    return YAP_V2_INVALID_ARGUMENT;
-  status = YAP_V2_config_load(config_path, &runtime->config, error, sizeof(error));
-  if (status != YAP_V2_OK) return status;
-  status = YAP_V2_manifest_load_for_config(manifest_path, &runtime->config, &runtime->manifest);
-  if (status != YAP_V2_OK) return status;
-  status = manager_resource_open(index_dir, manifest_path, &runtime->config,
-                                 &runtime->manager_resource);
-  if (status != YAP_V2_OK) return status;
-  runtime->snapshot = YAP_V2_snapshot_acquire(&runtime->manager_resource->manager);
-  runtime->count = runtime->manifest.segment_count;
-  if (runtime->snapshot == NULL || runtime->count == 0U ||
-      !YAP_V2_snapshot_matches_manifest(runtime->snapshot, &runtime->manifest))
-    return YAP_V2_CONFLICT;
-  runtime->query = calloc(runtime->count, sizeof(*runtime->query));
-  runtime->segments = calloc(runtime->count, sizeof(*runtime->segments));
-  if (runtime->query == NULL || runtime->segments == NULL)
-    return YAP_V2_ALLOCATION_FAILED;
-  for (i = 0U; i < runtime->count; i++) {
-    status = segment_resource_open(index_dir, &runtime->config,
-                                   &runtime->manifest.segments[i],
-                                   &runtime->segments[i]);
-    if (status != YAP_V2_OK) return status;
-    segment_resource_bind(runtime->segments[i], &runtime->query[i]);
-  }
-  status = YAP_V2_query_corpus_stats_build(runtime->snapshot, runtime->query,
-                                           runtime->count, &runtime->corpus_stats);
-  if (status == YAP_V2_OK) status = ann_resource_create(&runtime->ann_resource);
-  if (status == YAP_V2_OK && runtime->config.vector_metric != YAP_V2_VECTOR_DISABLED) {
-    int cache_status = YAP_V2_ann_corpus_load_cache(index_dir, &runtime->config,
-                                                    &runtime->manifest,
-                                                    &runtime->ann_resource->corpus);
-    if (cache_status != YAP_V2_OK) {
-      status = runtime_build_ann_corpus(runtime, &runtime->ann_resource->corpus);
-      if (status == YAP_V2_OK) {
-        runtime->ann_rebuilds = saturated_add_u64(runtime->ann_rebuilds, 1U);
-        if (runtime->ann_resource->corpus.vector_count > 0U)
-          (void)YAP_V2_ann_corpus_save_cache(
-            index_dir, &runtime->ann_resource->corpus);
-      }
-    }
-  }
-  if (status == YAP_V2_OK && runtime->config.vector_metric != YAP_V2_VECTOR_DISABLED)
-    status = YAP_V2_ann_query_plan_build(&runtime->ann_resource->corpus,
-                                         &runtime->manifest,
-                                         &runtime->ann_plan);
-  return status;
-}
-
-static int runtime_open(HTTP_RUNTIME *runtime, const char *index_dir) {
-  size_t attempt;
-  int status = YAP_V2_CONFLICT;
-  for (attempt = 0U; attempt < 4U; attempt++) {
-    status = runtime_open_once(runtime, index_dir);
-    if (status != YAP_V2_OK) {
-      runtime_close(runtime);
-      return status;
-    }
-    if (YAP_V2_snapshot_generation(runtime->snapshot) == runtime->manifest.generation)
-      return YAP_V2_OK;
-    runtime_close(runtime);
-  }
-  return YAP_V2_CONFLICT;
-}
-
-static int runtime_allocate_open(const char *index_dir, HTTP_RUNTIME **output) {
-  HTTP_RUNTIME *runtime;
-  int status;
-  if (index_dir == NULL || output == NULL) return YAP_V2_INVALID_ARGUMENT;
-  *output = NULL;
-  runtime = calloc(1U, sizeof(*runtime));
-  if (runtime == NULL) return YAP_V2_ALLOCATION_FAILED;
-  status = runtime_open(runtime, index_dir);
-  if (status == YAP_V2_OK) status = runtime_enable_references(runtime);
-  if (status != YAP_V2_OK) {
-    runtime_close(runtime);
-    free(runtime);
-    return status;
-  }
-  *output = runtime;
-  return YAP_V2_OK;
-}
-
-static int runtime_allocate_candidate(
-    HTTP_RUNTIME *previous, const char *index_dir,
-    HTTP_ANN_RESOURCE *replacement_ann, HTTP_RUNTIME **output) {
-  HTTP_RUNTIME *runtime = NULL;
-  YAP_V2_MANIFEST_SEGMENT_MAP previous_segments;
-  char manifest_path[4096];
-  size_t i;
-  int manager_changed = 0;
-  int status = YAP_V2_OK;
-  if (previous == NULL || index_dir == NULL || output == NULL)
-    return YAP_V2_INVALID_ARGUMENT;
-  *output = NULL;
-  YAP_V2_manifest_segment_map_init(&previous_segments);
-  runtime = calloc(1U, sizeof(*runtime));
-  if (runtime == NULL) return YAP_V2_ALLOCATION_FAILED;
-  runtime->config = previous->config;
-  YAP_V2_manifest_init(&runtime->manifest);
-  YAP_V2_ann_query_plan_init(&runtime->ann_plan);
-  if (pthread_mutex_init(&runtime->ann_stats_lock, NULL) != 0) {
-    free(runtime);
-    return YAP_V2_IO_ERROR;
-  }
-  runtime->ann_stats_initialized = 1;
-  if (path_join(manifest_path, sizeof(manifest_path), index_dir,
-                "manifest.yap2") != 0) {
-    status = YAP_V2_INVALID_ARGUMENT;
-    goto done;
-  }
-  status = YAP_V2_manifest_load_for_config(manifest_path, &runtime->config,
-                                           &runtime->manifest);
-  if (status != YAP_V2_OK) goto done;
-  runtime->manager_resource = previous->manager_resource;
-  manager_resource_retain(runtime->manager_resource);
-  status = YAP_V2_snapshot_manager_reload(
-    &runtime->manager_resource->manager, &manager_changed);
-  if (status != YAP_V2_OK) goto done;
-  runtime->snapshot = YAP_V2_snapshot_acquire(&runtime->manager_resource->manager);
-  runtime->count = runtime->manifest.segment_count;
-  if (runtime->snapshot == NULL || runtime->count == 0U ||
-      !YAP_V2_snapshot_matches_manifest(runtime->snapshot, &runtime->manifest)) {
-    status = YAP_V2_CONFLICT;
-    goto done;
-  }
-  runtime->query = calloc(runtime->count, sizeof(*runtime->query));
-  runtime->segments = calloc(runtime->count, sizeof(*runtime->segments));
-  if (runtime->query == NULL || runtime->segments == NULL) {
-    status = YAP_V2_ALLOCATION_FAILED;
-    goto done;
-  }
-  status = YAP_V2_manifest_segment_map_build(&previous_segments,
-                                              &previous->manifest);
-  if (status != YAP_V2_OK) goto done;
-  for (i = 0U; i < runtime->count; i++) {
-    size_t previous_index = 0U;
-    const YAP_V2_SEGMENT_DESCRIPTOR *descriptor = &runtime->manifest.segments[i];
-    if (YAP_V2_manifest_segment_map_find(&previous_segments, descriptor->id,
-                                         &previous_index) == YAP_V2_OK &&
-        YAP_V2_segment_descriptor_equal(
-          descriptor, &previous->manifest.segments[previous_index])) {
-      runtime->segments[i] = previous->segments[previous_index];
-      segment_resource_retain(runtime->segments[i]);
-    } else {
-      status = segment_resource_open(index_dir, &runtime->config, descriptor,
-                                     &runtime->segments[i]);
-      if (status != YAP_V2_OK) goto done;
-    }
-    segment_resource_bind(runtime->segments[i], &runtime->query[i]);
-  }
-  status = YAP_V2_query_corpus_stats_build(runtime->snapshot, runtime->query,
-                                           runtime->count,
-                                           &runtime->corpus_stats);
-  if (status != YAP_V2_OK) goto done;
-  runtime->ann_resource = replacement_ann != NULL ? replacement_ann :
-                          previous->ann_resource;
-  ann_resource_retain(runtime->ann_resource);
-  if (runtime->ann_resource == NULL) {
-    status = YAP_V2_CONFLICT;
-    goto done;
-  }
-  if (runtime->config.vector_metric != YAP_V2_VECTOR_DISABLED) {
-    status = YAP_V2_ann_query_plan_build(&runtime->ann_resource->corpus,
-                                         &runtime->manifest,
-                                         &runtime->ann_plan);
-    if (status != YAP_V2_OK) goto done;
-  }
-  status = runtime_enable_references(runtime);
-done:
-  YAP_V2_manifest_segment_map_free(&previous_segments);
-  if (status != YAP_V2_OK) {
-    runtime_close(runtime);
-    free(runtime);
-    return status;
-  }
-  *output = runtime;
-  return YAP_V2_OK;
-}
-
-static HTTP_RUNTIME *runtime_state_acquire(HTTP_RUNTIME_STATE *state) {
-  HTTP_RUNTIME *current;
-  pthread_mutex_lock(&state->lock);
-  current = state->current;
-  runtime_retain(current);
-  pthread_mutex_unlock(&state->lock);
-  return current;
-}
-
-static void runtime_copy_observability(HTTP_RUNTIME *candidate,
-                                       HTTP_RUNTIME *previous) {
-  if (candidate == NULL || previous == NULL) return;
-  pthread_mutex_lock(&previous->ann_stats_lock);
-  candidate->ann_stats = previous->ann_stats;
-  candidate->ann_rebuilds = previous->ann_rebuilds;
-  candidate->ann_rebuild_failures = previous->ann_rebuild_failures;
-  pthread_mutex_unlock(&previous->ann_stats_lock);
-}
-
-static int runtime_state_publish_replacement(HTTP_RUNTIME_STATE *state,
-                                             HTTP_RUNTIME *expected,
-                                             HTTP_RUNTIME **candidate) {
-  HTTP_RUNTIME *published_previous = NULL;
-  int status = YAP_V2_CONFLICT;
-  if (state == NULL || expected == NULL || candidate == NULL || *candidate == NULL)
-    return YAP_V2_INVALID_ARGUMENT;
-  pthread_mutex_lock(&state->lock);
-  if (state->current == expected) {
-    published_previous = state->current;
-    state->current = *candidate;
-    *candidate = NULL;
-    status = YAP_V2_OK;
-  }
-  pthread_mutex_unlock(&state->lock);
-  runtime_release(published_previous);
-  return status;
-}
-
-static int runtime_manifest_relation(const HTTP_RUNTIME *current,
-                                     const char *index_dir, int *changed) {
-  YAP_V2_MANIFEST manifest;
-  char manifest_path[4096];
-  size_t i;
-  int status;
-  if (current == NULL || index_dir == NULL || changed == NULL)
-    return YAP_V2_INVALID_ARGUMENT;
-  *changed = 0;
-  YAP_V2_manifest_init(&manifest);
-  if (path_join(manifest_path, sizeof(manifest_path), index_dir,
-                "manifest.yap2") != 0)
-    return YAP_V2_INVALID_ARGUMENT;
-  status = YAP_V2_manifest_load_for_config(manifest_path, &current->config,
-                                           &manifest);
-  if (status != YAP_V2_OK) goto done;
-  if (manifest.generation < current->manifest.generation) {
-    status = YAP_V2_CONFLICT;
-    goto done;
-  }
-  if (manifest.generation > current->manifest.generation) {
-    *changed = 1;
-    goto done;
-  }
-  if (manifest.segment_count != current->manifest.segment_count) {
-    status = YAP_V2_CONFLICT;
-    goto done;
-  }
-  for (i = 0U; i < manifest.segment_count; i++) {
-    if (!YAP_V2_segment_descriptor_equal(&manifest.segments[i],
-                                         &current->manifest.segments[i])) {
-      status = YAP_V2_CONFLICT;
-      break;
-    }
-  }
-done:
-  YAP_V2_manifest_free(&manifest);
-  return status;
-}
-
-static int runtime_state_reload(HTTP_RUNTIME_STATE *state) {
-  HTTP_RUNTIME *previous, *candidate = NULL;
-  int changed = 0;
-  int status;
-  previous = runtime_state_acquire(state);
-  if (previous == NULL) return YAP_V2_CONFLICT;
-  status = runtime_manifest_relation(previous, state->index_dir, &changed);
-  if (status != YAP_V2_OK || !changed) {
-    runtime_release(previous);
-    return status;
-  }
-  status = runtime_allocate_candidate(previous, state->index_dir, NULL,
-                                      &candidate);
-  if (status != YAP_V2_OK) {
-    runtime_release(previous);
-    return status;
-  }
-  if (candidate->manifest.generation <= previous->manifest.generation) {
-    runtime_release(candidate);
-    runtime_release(previous);
-    return YAP_V2_CONFLICT;
-  }
-  runtime_copy_observability(candidate, previous);
-  status = runtime_state_publish_replacement(state, previous, &candidate);
-  runtime_release(candidate);
-  runtime_release(previous);
-  return status;
 }
 
 static int only_keys(yyjson_val *object, const char *const *allowed) {
@@ -824,7 +161,7 @@ static int cursor_decode(const char *cursor, uint64_t expected_generation,
   *offset = (size_t)parsed_offset; return 0;
 }
 
-static int parse_request(yyjson_val *root, const HTTP_RUNTIME *runtime,
+static int parse_request(yyjson_val *root, const YAP_V2_CONFIG *config,
                          YAP_V2_HTTP_OPERATION operation, YAP_V2_QUERY_REQUEST *request,
                          float **vector_out, YAP_V2_RETRIEVE_OPTIONS *retrieve) {
   static const char *const search_keys[] = {"query","vector","mode","scope","filter","operator","phrase","limit","cursor",NULL};
@@ -853,17 +190,17 @@ static int parse_request(yyjson_val *root, const HTTP_RUNTIME *runtime,
     request->query.data = (const unsigned char *)yyjson_get_str(query); request->query.len = yyjson_get_len(query);
   }
   if (vector != NULL) {
-    if (!yyjson_is_arr(vector) || yyjson_arr_size(vector) != runtime->config.vector_dimensions ||
-        runtime->config.vector_dimensions == 0U) return -1;
-    values = malloc(sizeof(*values) * runtime->config.vector_dimensions);
+    if (!yyjson_is_arr(vector) || yyjson_arr_size(vector) != config->vector_dimensions ||
+        config->vector_dimensions == 0U) return -1;
+    values = malloc(sizeof(*values) * config->vector_dimensions);
     if (values == NULL) return -2;
-    for (i = 0U; i < runtime->config.vector_dimensions; i++) {
+    for (i = 0U; i < config->vector_dimensions; i++) {
       value = yyjson_arr_get(vector, i);
       if (!yyjson_is_num(value) || !isfinite(yyjson_get_num(value))) { free(values); return -1; }
       values[i] = (float)yyjson_get_num(value);
       if (!isfinite(values[i])) { free(values); return -1; }
     }
-    request->query_vector = values; request->query_dimensions = runtime->config.vector_dimensions;
+    request->query_vector = values; request->query_dimensions = config->vector_dimensions;
   }
   if ((request->mode != YAP_V2_SEARCH_VECTOR && request->query.len == 0U) ||
       (request->mode != YAP_V2_SEARCH_LEXICAL && request->query_vector == NULL)) { free(values); return -1; }
@@ -914,7 +251,7 @@ static int bytes_equal(YAP_V2_BYTES_VIEW left, YAP_V2_BYTES_VIEW right) {
                             memcmp(left.data, right.data, left.len) == 0));
 }
 
-static int search_result_views(const HTTP_RUNTIME *runtime,
+static int search_result_views(const YAP_V2_SEARCH_SNAPSHOT *snapshot,
                                const YAP_V2_QUERY_REQUEST *request,
                                const YAP_V2_QUERY_HIT *hit,
                                const YAP_V2_DOCUMENT_VIEW **document,
@@ -924,9 +261,9 @@ static int search_result_views(const HTTP_RUNTIME *runtime,
   YAP_V2_DOCUMENT_HIT document_hit;
   const YAP_V2_BYTES_VIEW *terms = NULL;
   size_t term_count = 0U;
-  if (hit->segment_ordinal >= YAP_V2_snapshot_segment_count(runtime->snapshot))
+  if (hit->segment_ordinal >= YAP_V2_snapshot_segment_count(snapshot))
     return YAP_V2_CONFLICT;
-  segment = YAP_V2_snapshot_segment_documents(runtime->snapshot, hit->segment_ordinal);
+  segment = YAP_V2_snapshot_segment_documents(snapshot, hit->segment_ordinal);
   if (segment == NULL) return YAP_V2_CONFLICT;
   if (request->scope == YAP_V2_SEARCH_DOCUMENTS) {
     if (hit->object_ordinal >= segment->document_count) return YAP_V2_CONFLICT;
@@ -940,7 +277,7 @@ static int search_result_views(const HTTP_RUNTIME *runtime,
     passage = &segment->passages[hit->object_ordinal];
     if (!bytes_equal(passage->id, hit->id) ||
         !bytes_equal(passage->parent_document_id, hit->parent_document_id) ||
-        YAP_V2_snapshot_lookup_document(runtime->snapshot, hit->parent_document_id,
+        YAP_V2_snapshot_lookup_document(snapshot, hit->parent_document_id,
                                         &document_hit) != YAP_V2_OK ||
         document_hit.document == NULL) return YAP_V2_CONFLICT;
     *document = document_hit.document;
@@ -954,7 +291,7 @@ static int search_result_views(const HTTP_RUNTIME *runtime,
                                YAP_V2_HTTP_SNIPPET_GRAPHEMES, snippet);
 }
 
-static int make_response(const HTTP_RUNTIME *runtime, YAP_V2_HTTP_OPERATION operation,
+static int make_response(const YAP_V2_SEARCH_SNAPSHOT *snapshot, YAP_V2_HTTP_OPERATION operation,
                          const YAP_V2_QUERY_HIT *hits, size_t hit_count,
                          const YAP_V2_QUERY_REQUEST *request,
                          const YAP_V2_RETRIEVE_OPTIONS *options, int has_more,
@@ -966,13 +303,13 @@ static int make_response(const HTTP_RUNTIME *runtime, YAP_V2_HTTP_OPERATION oper
   if (doc == NULL) return YAP_V2_ALLOCATION_FAILED;
   root = yyjson_mut_obj(doc); array = yyjson_mut_arr(doc); yyjson_mut_doc_set_root(doc, root);
   if (root == NULL || array == NULL || !yyjson_mut_obj_add_uint(doc, root, "api_version", 2U) ||
-      !yyjson_mut_obj_add_uint(doc, root, "generation", YAP_V2_snapshot_generation(runtime->snapshot))) goto memory;
+      !yyjson_mut_obj_add_uint(doc, root, "generation", YAP_V2_snapshot_generation(snapshot))) goto memory;
   if (operation == YAP_V2_HTTP_SEARCH) {
     char cursor[160];
     if (!yyjson_mut_obj_add_uint(doc, root, "total", hit_count) ||
         !yyjson_mut_obj_add_val(doc, root, "results", array)) goto memory;
     if (has_more) {
-      if (cursor_encode(YAP_V2_snapshot_generation(runtime->snapshot), query_digest, next_offset,
+      if (cursor_encode(YAP_V2_snapshot_generation(snapshot), query_digest, next_offset,
                         cursor, sizeof(cursor)) != 0 ||
           !yyjson_mut_obj_add_strcpy(doc, root, "next_cursor", cursor)) goto memory;
     } else if (!yyjson_mut_obj_add_null(doc, root, "next_cursor")) goto memory;
@@ -980,7 +317,7 @@ static int make_response(const HTTP_RUNTIME *runtime, YAP_V2_HTTP_OPERATION oper
       const YAP_V2_DOCUMENT_VIEW *document;
       YAP_V2_BYTES_VIEW snippet;
       yyjson_mut_val *item = yyjson_mut_obj(doc);
-      status = search_result_views(runtime, request, &hits[i], &document, &snippet);
+      status = search_result_views(snapshot, request, &hits[i], &document, &snippet);
       if (status != YAP_V2_OK) goto done;
       if (item == NULL || !yyjson_mut_obj_add_val(doc, item, "id", view_string(doc, hits[i].id)) ||
           !yyjson_mut_obj_add_val(doc, item, "document_id", view_string(doc, hits[i].parent_document_id)) ||
@@ -995,7 +332,7 @@ static int make_response(const HTTP_RUNTIME *runtime, YAP_V2_HTTP_OPERATION oper
   } else {
     context = malloc(options->max_context_bytes); citations = calloc(options->max_passages, sizeof(*citations));
     if (context == NULL || citations == NULL) goto memory;
-    status = YAP_V2_retrieve_context(runtime->snapshot, hits, hit_count, options, context,
+    status = YAP_V2_retrieve_context(snapshot, hits, hit_count, options, context,
                                      options->max_context_bytes, &context_bytes, citations,
                                      options->max_passages, &citation_count);
     if (status != YAP_V2_OK) goto done;
@@ -1116,20 +453,20 @@ done:
   return status;
 }
 
-static int http_execute_loaded(HTTP_RUNTIME *runtime, const char *index_dir,
+static int http_execute_loaded(YAP_V2_SEARCH_GENERATION *generation, const char *index_dir,
                                YAP_V2_HTTP_OPERATION operation,
                                const unsigned char *body, size_t body_bytes,
                                int *http_status, char **response,
                                size_t *response_bytes) {
   yyjson_doc *document = NULL; yyjson_val *root;
   YAP_V2_QUERY_REQUEST request; YAP_V2_RETRIEVE_OPTIONS retrieve;
-  YAP_V2_QUERY_STATS query_stats;
+  const YAP_V2_SEARCH_SNAPSHOT *snapshot;
+  const YAP_V2_CONFIG *config;
   YAP_V2_QUERY_HIT *hits = NULL; float *vector = NULL; size_t hit_count = 0U, offset = 0U;
   size_t page_limit, execution_limit, page_count, body_limit;
   unsigned char query_digest[32]; int status, parsed;
   if (http_status == NULL || response == NULL || response_bytes == NULL) return -1;
   memset(&request, 0, sizeof(request));
-  memset(&query_stats, 0, sizeof(query_stats));
   *http_status = 500; *response = NULL; *response_bytes = 0U;
   body_limit = operation == YAP_V2_HTTP_INGEST ?
                YAP_V2_HTTP_MAX_INGEST_BODY_BYTES : YAP_V2_HTTP_MAX_BODY_BYTES;
@@ -1157,18 +494,20 @@ static int http_execute_loaded(HTTP_RUNTIME *runtime, const char *index_dir,
     YAP_V2_update_result_free(&update);
     return *response == NULL ? -1 : 0;
   }
-  if (runtime == NULL) return -1;
+  if (generation == NULL) return -1;
+  snapshot = YAP_V2_generation_snapshot(generation);
+  config = YAP_V2_generation_config(generation);
   document = yyjson_read((const char *)body, body_bytes, YYJSON_READ_NOFLAG);
   root = document == NULL ? NULL : yyjson_doc_get_root(document);
   if (!yyjson_is_obj(root)) goto bad_request;
   if (operation == YAP_V2_HTTP_PREPARE) {
-    status = prepare_json(&runtime->config, root, response, response_bytes);
+    status = prepare_json(config, root, response, response_bytes);
     if (status == YAP_V2_INVALID_ARGUMENT || status == YAP_V2_INVALID_FORMAT ||
         status == YAP_V2_OUT_OF_RANGE) goto bad_request;
     if (status != YAP_V2_OK) goto unavailable;
     *http_status = 200; goto done;
   }
-  parsed = parse_request(root, runtime, operation, &request, &vector, &retrieve);
+  parsed = parse_request(root, config, operation, &request, &vector, &retrieve);
   if (parsed != 0) {
     if (parsed == -2) goto unavailable;
     goto bad_request;
@@ -1177,7 +516,7 @@ static int http_execute_loaded(HTTP_RUNTIME *runtime, const char *index_dir,
   if (operation == YAP_V2_HTTP_SEARCH && yyjson_obj_get(root, "cursor") != NULL) {
     yyjson_val *cursor = yyjson_obj_get(root, "cursor");
     if (!yyjson_is_str(cursor) || cursor_decode(yyjson_get_str(cursor),
-        YAP_V2_snapshot_generation(runtime->snapshot), query_digest, &offset) != 0) goto bad_request;
+        YAP_V2_snapshot_generation(snapshot), query_digest, &offset) != 0) goto bad_request;
   }
   page_limit = request.top_k;
   if (operation == YAP_V2_HTTP_SEARCH) {
@@ -1188,18 +527,12 @@ static int http_execute_loaded(HTTP_RUNTIME *runtime, const char *index_dir,
   hits = calloc(execution_limit, sizeof(*hits));
   if (hits == NULL) goto unavailable;
   request.top_k = execution_limit; request.candidate_k = execution_limit < 100U ? 100U : execution_limit;
-  status = YAP_V2_query_execute_with_ann(
-    runtime->snapshot, runtime->query, runtime->count, &runtime->corpus_stats,
-    runtime->config.vector_metric == YAP_V2_VECTOR_DISABLED ? NULL :
-      &runtime->ann_resource->corpus,
-    runtime->config.vector_metric == YAP_V2_VECTOR_DISABLED ? NULL : &runtime->ann_plan,
-    &request, hits, execution_limit, &hit_count, &query_stats);
-  runtime_record_ann_stats(runtime, &query_stats);
+  status = YAP_V2_generation_search(generation, &request, hits, execution_limit, &hit_count);
   if (status == YAP_V2_INVALID_ARGUMENT || status == YAP_V2_INVALID_FORMAT) goto bad_request;
   if (status != YAP_V2_OK) goto unavailable;
   if (offset > hit_count) goto bad_request;
   page_count = hit_count - offset < page_limit ? hit_count - offset : page_limit;
-  status = make_response(runtime, operation, hits + offset, page_count, &request, &retrieve,
+  status = make_response(snapshot, operation, hits + offset, page_count, &request, &retrieve,
                          operation == YAP_V2_HTTP_SEARCH && hit_count > offset + page_count,
                          offset + page_count, query_digest, response, response_bytes);
   if (status != YAP_V2_OK) goto unavailable;
@@ -1425,7 +758,7 @@ int YAP_V2_http_runtime_execute_ingest_batch(
     (void)apply_ingest_group(
       state->index_dir, parsed, items, group_indices, group_count,
       &published_generations, &published_requests);
-  if (published_generations != 0U && runtime_state_reload(state) != YAP_V2_OK) {
+  if (published_generations != 0U && YAP_V2_generation_store_reload(state->generations) != YAP_V2_OK) {
     for (i = 0U; i < item_count; i++) {
       if (items[i].http_status != 200) continue;
       free(items[i].response);
@@ -1496,9 +829,9 @@ int YAP_V2_http_runtime_open(YAP_V2_HTTP_RUNTIME *runtime, const char *index_dir
     pthread_mutex_destroy(&state->update_lock); pthread_mutex_destroy(&state->lock);
     free(state); return YAP_V2_ALLOCATION_FAILED;
   }
-  status = runtime_allocate_open(state->index_dir, &state->current);
+  status = YAP_V2_generation_store_open(state->index_dir, &state->generations);
   if (status != YAP_V2_OK) {
-    runtime_release(state->current); free(state->index_dir);
+    free(state->index_dir);
     pthread_mutex_destroy(&state->ann_maintenance_lock);
     pthread_mutex_destroy(&state->update_lock); pthread_mutex_destroy(&state->lock);
     free(state); return status;
@@ -1511,13 +844,7 @@ void YAP_V2_http_runtime_close(YAP_V2_HTTP_RUNTIME *runtime) {
   HTTP_RUNTIME_STATE *state;
   if (runtime == NULL || runtime->state == NULL) return;
   state = runtime->state;
-  pthread_mutex_lock(&state->lock);
-  {
-    HTTP_RUNTIME *current = state->current;
-    state->current = NULL;
-    pthread_mutex_unlock(&state->lock);
-    runtime_release(current);
-  }
+  YAP_V2_generation_store_close(state->generations);
   pthread_mutex_destroy(&state->ann_maintenance_lock);
   pthread_mutex_destroy(&state->update_lock); pthread_mutex_destroy(&state->lock);
   free(state->index_dir); free(state); runtime->state = NULL;
@@ -1537,7 +864,7 @@ int YAP_V2_http_runtime_execute(YAP_V2_HTTP_RUNTIME *runtime,
     result = http_execute_loaded(NULL, state->index_dir, operation, body, body_bytes,
                                  http_status, response, response_bytes);
     if (result == 0 && *http_status == 200) {
-      if (runtime_state_reload(state) != YAP_V2_OK) {
+      if (YAP_V2_generation_store_reload(state->generations) != YAP_V2_OK) {
         free(*response); *response = error_json("reload_failed",
           "index was updated but the new snapshot could not be loaded", response_bytes);
         *http_status = 503; result = *response == NULL ? -1 : 0;
@@ -1547,11 +874,11 @@ int YAP_V2_http_runtime_execute(YAP_V2_HTTP_RUNTIME *runtime,
     return result;
   }
   {
-    HTTP_RUNTIME *current = runtime_state_acquire(state);
+    YAP_V2_SEARCH_GENERATION *current = YAP_V2_generation_acquire(state->generations);
     if (current == NULL) return -1;
     result = http_execute_loaded(current, state->index_dir, operation, body,
                                body_bytes, http_status, response, response_bytes);
-    runtime_release(current);
+    YAP_V2_generation_release(current);
   }
   return result;
 }
@@ -1559,35 +886,13 @@ int YAP_V2_http_runtime_execute(YAP_V2_HTTP_RUNTIME *runtime,
 int YAP_V2_http_runtime_state(YAP_V2_HTTP_RUNTIME *runtime,
                               YAP_V2_OPERATIONAL_STATE *operational) {
   HTTP_RUNTIME_STATE *state;
-  HTTP_RUNTIME *current;
+  YAP_V2_SEARCH_GENERATION *current;
   if (runtime == NULL || runtime->state == NULL || operational == NULL)
     return YAP_V2_INVALID_ARGUMENT;
   state = runtime->state;
-  current = runtime_state_acquire(state);
+  current = YAP_V2_generation_acquire(state->generations);
   memset(operational, 0, sizeof(*operational));
-  operational->ready = current != NULL;
-  if (current != NULL) {
-    operational->generation = current->manifest.generation;
-    operational->segment_count = current->manifest.segment_count;
-    operational->embedding_configured =
-      current->config.vector_metric != YAP_V2_VECTOR_DISABLED;
-    operational->embedding_dimensions = current->config.vector_dimensions;
-    memcpy(operational->embedding_model_id, current->config.vector_model_id,
-           strlen(current->config.vector_model_id) + 1U);
-    operational->ann_base_generation = current->ann_resource->corpus.generation;
-    operational->ann_base_vectors = current->ann_resource->corpus.vector_count;
-    operational->ann_delta_segments = current->ann_plan.delta_segment_count;
-    operational->ann_missing_base_segments = current->ann_plan.missing_base_segment_count;
-    pthread_mutex_lock(&current->ann_stats_lock);
-    operational->ann_base_search_calls = current->ann_stats.base_search_calls;
-    operational->ann_delta_search_calls = current->ann_stats.delta_search_calls;
-    operational->ann_retry_search_calls = current->ann_stats.retry_search_calls;
-    operational->ann_candidates_examined = current->ann_stats.candidates_examined;
-    operational->ann_candidates_rejected = current->ann_stats.candidates_rejected;
-    operational->ann_rebuilds = current->ann_rebuilds;
-    operational->ann_rebuild_failures = current->ann_rebuild_failures;
-    pthread_mutex_unlock(&current->ann_stats_lock);
-  }
+  YAP_V2_generation_observe(current, operational);
   pthread_mutex_lock(&state->lock);
   operational->ingest_microbatches = state->ingest_microbatches;
   operational->ingest_requests = state->ingest_requests;
@@ -1603,7 +908,7 @@ int YAP_V2_http_runtime_state(YAP_V2_HTTP_RUNTIME *runtime,
   pthread_mutex_unlock(&state->lock);
   {
     int available = current != NULL;
-    runtime_release(current);
+    YAP_V2_generation_release(current);
     return available ? YAP_V2_OK : YAP_V2_CONFLICT;
   }
 }
@@ -1625,68 +930,19 @@ int YAP_V2_http_runtime_reload(YAP_V2_HTTP_RUNTIME *runtime) {
   if (runtime == NULL || runtime->state == NULL) return YAP_V2_INVALID_ARGUMENT;
   state = runtime->state;
   pthread_mutex_lock(&state->update_lock);
-  status = runtime_state_reload(state);
+  status = YAP_V2_generation_store_reload(state->generations);
   pthread_mutex_unlock(&state->update_lock);
   return status;
 }
 
 int YAP_V2_http_runtime_maintain_ann(YAP_V2_HTTP_RUNTIME *runtime) {
   HTTP_RUNTIME_STATE *state;
-  HTTP_RUNTIME *base = NULL, *replacement = NULL;
-  HTTP_ANN_RESOURCE *replacement_ann = NULL;
-  int status = YAP_V2_OK, needed = 0;
+  int status;
   if (runtime == NULL || runtime->state == NULL) return YAP_V2_INVALID_ARGUMENT;
   state = runtime->state;
   pthread_mutex_lock(&state->ann_maintenance_lock);
   pthread_mutex_lock(&state->update_lock);
-  base = runtime_state_acquire(state);
-  if (base != NULL && base->config.vector_metric != YAP_V2_VECTOR_DISABLED &&
-      (base->ann_plan.delta_segment_count > YAP_V2_ANN_MAX_DELTA_SEGMENTS ||
-       base->ann_plan.missing_base_segment_count > 0U)) {
-    needed = 1;
-    status = ann_resource_create(&replacement_ann);
-    if (status == YAP_V2_OK)
-      status = runtime_build_ann_corpus(base, &replacement_ann->corpus);
-  }
-  if (!needed) {
-    runtime_release(base);
-    pthread_mutex_unlock(&state->update_lock);
-    pthread_mutex_unlock(&state->ann_maintenance_lock);
-    return YAP_V2_OK;
-  }
-  if (status != YAP_V2_OK) {
-    pthread_mutex_lock(&base->ann_stats_lock);
-    base->ann_rebuild_failures = saturated_add_u64(
-      base->ann_rebuild_failures, 1U);
-    pthread_mutex_unlock(&base->ann_stats_lock);
-    goto done;
-  }
-  if (replacement_ann->corpus.vector_count > 0U)
-    (void)YAP_V2_ann_corpus_save_cache(state->index_dir,
-                                       &replacement_ann->corpus);
-  status = runtime_allocate_candidate(base, state->index_dir, replacement_ann,
-                                      &replacement);
-  if (status == YAP_V2_OK &&
-      replacement->manifest.generation != base->manifest.generation)
-    status = YAP_V2_CONFLICT;
-  if (status == YAP_V2_OK) {
-    runtime_copy_observability(replacement, base);
-    pthread_mutex_lock(&replacement->ann_stats_lock);
-    replacement->ann_rebuilds = saturated_add_u64(
-      replacement->ann_rebuilds, 1U);
-    pthread_mutex_unlock(&replacement->ann_stats_lock);
-    status = runtime_state_publish_replacement(state, base, &replacement);
-  }
-  if (status != YAP_V2_OK) {
-    pthread_mutex_lock(&base->ann_stats_lock);
-    base->ann_rebuild_failures = saturated_add_u64(
-      base->ann_rebuild_failures, 1U);
-    pthread_mutex_unlock(&base->ann_stats_lock);
-  }
-done:
-  runtime_release(replacement);
-  ann_resource_release(replacement_ann);
-  runtime_release(base);
+  status = YAP_V2_generation_store_maintain_ann(state->generations);
   pthread_mutex_unlock(&state->update_lock);
   pthread_mutex_unlock(&state->ann_maintenance_lock);
   return status;
@@ -1695,16 +951,15 @@ done:
 int YAP_V2_http_execute(const char *index_dir, YAP_V2_HTTP_OPERATION operation,
                         const unsigned char *body, size_t body_bytes, int *http_status,
                         char **response, size_t *response_bytes) {
-  HTTP_RUNTIME runtime;
+  YAP_V2_SEARCH_GENERATION *generation = NULL;
   int status, result;
   if (operation == YAP_V2_HTTP_INGEST)
     return http_execute_loaded(NULL, index_dir, operation, body, body_bytes,
                                http_status, response, response_bytes);
-  memset(&runtime, 0, sizeof(runtime));
-  status = runtime_open(&runtime, index_dir);
+  status = YAP_V2_generation_open(index_dir, &generation);
   if (status != YAP_V2_OK) return -1;
-  result = http_execute_loaded(&runtime, index_dir, operation, body, body_bytes,
+  result = http_execute_loaded(generation, index_dir, operation, body, body_bytes,
                                http_status, response, response_bytes);
-  runtime_close(&runtime);
+  YAP_V2_generation_release(generation);
   return result;
 }
