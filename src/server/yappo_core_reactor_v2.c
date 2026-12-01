@@ -332,44 +332,28 @@ void YAP_V2_core_reactor_execute_ingest_batch(void *context, void **items,
     enqueue_message(executions[i]->reactor, &executions[i]->message);
 }
 
-static const char *allow_for_target(const char *target) {
-  if (strcmp(target, "/v2/search") == 0 || strcmp(target, "/v2/retrieve") == 0)
-    return "QUERY";
-  if (strcmp(target, "/v2/documents:batch") == 0) return "POST";
-  if (strcmp(target, "/health/ready") == 0) return "GET";
-  return NULL;
-}
-
-static int is_query_target(const char *target) {
-  return strcmp(target, "/v2/search") == 0 ||
-         strcmp(target, "/v2/retrieve") == 0;
-}
-
 static void submit_request(connection_t *connection) {
   reactor_t *reactor = connection->reactor;
   server_state_t *server = reactor->server;
   YAP_V2_CORE_HTTP_REQUEST *request = &connection->request;
   YAP_V2_EXECUTOR *executor;
   execution_t *execution;
-  const char *allow = allow_for_target(request->target);
-  int accept_query = is_query_target(request->target);
+  const YAP_V2_CORE_ROUTE *route = &YAP_V2_core_routes[request->route];
+  const char *allow = route->method;
+  int accept_query = allow != NULL && strcmp(allow, "QUERY") == 0;
   int status;
   if (allow == NULL) {
     respond_error(connection, 404, "not_found", "Not Found", NULL, 0);
     return;
   }
-  if ((accept_query && strcmp(request->method, "QUERY") != 0) ||
-      (strcmp(request->target, "/v2/documents:batch") == 0 &&
-       strcmp(request->method, "POST") != 0) ||
-      (strcmp(request->target, "/health/ready") == 0 &&
-       strcmp(request->method, "GET") != 0)) {
+  if (strcmp(request->method, allow) != 0) {
     respond_error(connection, 405, "method_not_allowed", "Method Not Allowed",
                   allow, accept_query);
     return;
   }
-  if (strcmp(request->target, "/health/ready") == 0) {
+  if (request->route == YAP_V2_CORE_READY) {
     if (request->have_content_length) {
-      respond_error(connection, 400, "invalid_request", "Bad Request", "GET", 0);
+      respond_error(connection, 400, "invalid_request", "Bad Request", allow, 0);
       return;
     }
   } else {
@@ -392,13 +376,8 @@ static void submit_request(connection_t *connection) {
   execution->message.type = MESSAGE_COMPLETE;
   execution->reactor = reactor;
   execution->connection = connection;
-  execution->health_request = strcmp(request->target, "/health/ready") == 0;
-  if (strcmp(request->target, "/v2/retrieve") == 0)
-    execution->operation = YAP_V2_HTTP_RETRIEVE;
-  else if (strcmp(request->target, "/v2/documents:batch") == 0)
-    execution->operation = YAP_V2_HTTP_INGEST;
-  else
-    execution->operation = YAP_V2_HTTP_SEARCH;
+  execution->health_request = request->route == YAP_V2_CORE_READY;
+  execution->operation = route->operation;
   if (execution->operation == YAP_V2_HTTP_INGEST &&
       YAP_V2_authorize_write(
         &server->runtime_policy,
@@ -512,7 +491,7 @@ static void read_callback(struct bufferevent *buffered_event, void *opaque) {
     evbuffer_drain(input, head_bytes);
     connection->request_head_parsed = 1;
     connection->close_after_response = connection->request.close_connection;
-    if (strcmp(connection->request.target, "/v2/documents:batch") == 0) {
+    if (connection->request.route == YAP_V2_CORE_INGEST) {
       struct timeval ingest_timeout;
       ingest_timeout.tv_sec = (time_t)(
         server->runtime_policy.ingest_timeout_ms / 1000U);
@@ -521,8 +500,7 @@ static void read_callback(struct bufferevent *buffered_event, void *opaque) {
       bufferevent_set_timeouts(buffered_event, &ingest_timeout, &ingest_timeout);
     }
     if (connection->request.have_content_length) {
-      size_t limit = strcmp(connection->request.target,
-                            "/v2/documents:batch") == 0 ?
+      size_t limit = connection->request.route == YAP_V2_CORE_INGEST ?
                      server->runtime_policy.ingest_max_body_bytes :
                      YAP_V2_HTTP_MAX_BODY_BYTES;
       if (connection->request.content_length > limit) {
@@ -530,7 +508,7 @@ static void read_callback(struct bufferevent *buffered_event, void *opaque) {
                             "Content Too Large");
         return;
       }
-      if (strcmp(connection->request.target, "/v2/documents:batch") == 0 &&
+      if (connection->request.route == YAP_V2_CORE_INGEST &&
           connection->request.content_length != 0U) {
         if (YAP_V2_runtime_limiter_acquire(
               server->writer_limiter,
@@ -615,7 +593,7 @@ static void complete_execution(execution_t *execution) {
   }
   if (execution->result != YAP_V2_OK ||
       write_response(connection, execution->http_status, NULL,
-                     is_query_target(connection->request.target),
+                     strcmp(YAP_V2_core_routes[connection->request.route].method, "QUERY") == 0,
                      execution->json, execution->json_bytes) != YAP_V2_OK) {
     free(execution->json);
     free(execution);

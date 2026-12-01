@@ -260,6 +260,40 @@ static double elapsed_seconds(struct timespec start, struct timespec end) {
   return (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_nsec - start.tv_nsec) / 1000000000.0;
 }
 
+static void check_route_methods(int port, const char *path, const char *allow) {
+  char request[256], header[64];
+  char *response = NULL;
+  assert_true(snprintf(request, sizeof(request),
+    "OPTIONS %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path) > 0);
+  assert_int_equal(ytest_http_send_text(port, request, &response), 0);
+  if (allow == NULL) {
+    assert_non_null(strstr(response, "404 Not Found"));
+    assert_null(strstr(response, "Allow:"));
+  } else {
+    assert_non_null(strstr(response, "405 Method Not Allowed"));
+    assert_true(snprintf(header, sizeof(header), "Allow: %s\r\n", allow) > 0);
+    assert_non_null(strstr(response, header));
+  }
+  assert_int_equal(strstr(response, "Accept-Query: application/json\r\n") != NULL,
+                   allow != NULL && strstr(allow, "QUERY") != NULL);
+  free(response);
+}
+
+static void test_public_and_internal_route_methods(void **state) {
+  static const struct { const char *path, *front_allow, *core_allow; } cases[] = {
+    {"/health/live", "GET", NULL}, {"/health/ready", "GET", "GET"},
+    {"/metrics", "GET", NULL}, {"/v2/search", "QUERY, POST", "QUERY"},
+    {"/v2/retrieve", "QUERY, POST", "QUERY"}, {"/v2/documents:batch", "POST", "POST"},
+    {"/v2/passages:prepare", "POST", NULL}, {"/unknown", NULL, NULL}
+  };
+  context_t *ctx = *state;
+  size_t i;
+  for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    check_route_methods(ctx->stack.front_port, cases[i].path, cases[i].front_allow);
+    check_route_methods(ctx->stack.core_port, cases[i].path, cases[i].core_allow);
+  }
+}
+
 static void test_front_core_v2_roundtrip(void **state){context_t *ctx=*state;char *response=NULL,*query_response=NULL;
   const char *body="{\"query\":\"apple\",\"vector\":[1,0],\"mode\":\"hybrid\",\"scope\":\"documents\",\"limit\":1}";char request[1024];
   response=get(ctx,"/health/live");assert_non_null(strstr(response,"200 OK"));assert_non_null(strstr(response,"\"status\":\"live\""));free(response);response=NULL;
@@ -656,6 +690,7 @@ static void test_foreground_process_lifecycle(void **state) {
 }
 
 int main(void){const struct CMUnitTest tests[]={
+  cmocka_unit_test_setup_teardown(test_public_and_internal_route_methods,setup,teardown),
   cmocka_unit_test_setup_teardown(test_front_core_v2_roundtrip,setup,teardown),
   cmocka_unit_test_setup_teardown(test_core_keeps_connection_for_sequential_requests,setup,teardown),
   cmocka_unit_test_setup_teardown(test_liveness_survives_readiness_failure,setup,teardown),

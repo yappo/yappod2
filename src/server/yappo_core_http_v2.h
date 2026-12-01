@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "config/yappo_runtime_policy_v2.h"
+#include "server/yappo_http_v2.h"
 
 #define YAP_V2_CORE_HTTP_MAX_LINE_BYTES 8192U
 #define YAP_V2_CORE_HTTP_MAX_HEADER_BYTES 65536U
@@ -21,9 +21,27 @@ typedef enum {
   YAP_V2_CORE_HTTP_NO_MEMORY = -5
 } YAP_V2_CORE_HTTP_STATUS;
 
+typedef enum {
+  YAP_V2_CORE_UNKNOWN,
+  YAP_V2_CORE_READY,
+  YAP_V2_CORE_SEARCH,
+  YAP_V2_CORE_RETRIEVE,
+  YAP_V2_CORE_INGEST,
+  YAP_V2_CORE_ROUTE_COUNT
+} YAP_V2_CORE_ROUTE_ID;
+
+typedef struct {
+  const char *path;
+  const char *method;
+  YAP_V2_HTTP_OPERATION operation; /* Used only for index operations. */
+} YAP_V2_CORE_ROUTE;
+
+extern const YAP_V2_CORE_ROUTE YAP_V2_core_routes[YAP_V2_CORE_ROUTE_COUNT];
+
 typedef struct {
   char method[16];
   char target[256];
+  YAP_V2_CORE_ROUTE_ID route;
   size_t content_length;
   int have_content_length;
   int json_content_type;
@@ -61,8 +79,8 @@ int YAP_V2_core_http_write_response(FILE *stream, int status, const char *conten
                                     const void *body, size_t body_bytes);
 int YAP_V2_core_http_client_request(YAP_V2_CORE_HTTP_CLIENT *client,
                                     const char *host, int port,
-                                    uint32_t timeout_ms, const char *method,
-                                    const char *target, const char *authorization,
+                                    uint32_t timeout_ms, YAP_V2_CORE_ROUTE_ID route,
+                                    const char *authorization,
                                     const void *body, size_t body_bytes,
                                     YAP_V2_CORE_HTTP_RESPONSE *response);
 
