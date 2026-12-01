@@ -136,6 +136,17 @@ static void test_hybrid_filter_and_scope_aggregation(void **state) {
                    YAP_V2_OK);
   assert_int_equal(hit_count, 1U); assert_memory_equal(hits[0].id.data, "passage-fruit", 13U);
   assert_memory_equal(hits[0].parent_document_id.data, "doc-fruit", 9U);
+  request.query = bytes("unmatched");
+  assert_int_equal(YAP_V2_query_execute(snapshot, &runtime, 1U, &corpus_stats, &request,
+                                        hits, 2U, &hit_count), YAP_V2_OK);
+  assert_int_equal(hit_count, 1U);
+  assert_float_equal(hits[0].lexical_score, 0.0, 0.0);
+  assert_float_equal(hits[0].fused_score, request.vector_weight / (YAP_HYBRID_RRF_K + 1.0),
+                     1e-12);
+  request.mode = YAP_V2_SEARCH_LEXICAL;
+  assert_int_equal(YAP_V2_query_execute(snapshot, &runtime, 1U, &corpus_stats, &request,
+                                        hits, 2U, &hit_count), YAP_V2_OK);
+  assert_int_equal(hit_count, 0U);
   YAP_V2_metadata_index_free(&metadata); YAP_V2_vector_segment_close(&vectors);
   YAP_V2_lexical_segment_close(&lexical); YAP_V2_snapshot_release(snapshot);
   YAP_V2_snapshot_manager_close(&manager); ytest_env_destroy(&env);

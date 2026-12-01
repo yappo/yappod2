@@ -585,6 +585,22 @@ int YAP_V2_query_corpus_stats_build(const YAP_V2_SEARCH_SNAPSHOT *snapshot,
   return status;
 }
 
+static int rank_candidates(CANDIDATE_SET *set, YAP_HYBRID_CANDIDATE **output) {
+  YAP_HYBRID_CANDIDATE *ranked;
+  size_t i;
+  *output = NULL;
+  if (set->count == 0U) return YAP_V2_OK;
+  ranked = calloc(set->count, sizeof(*ranked));
+  if (ranked == NULL) return YAP_V2_ALLOCATION_FAILED;
+  qsort(set->items, set->count, sizeof(*set->items), candidate_compare);
+  for (i = 0U; i < set->count; i++) {
+    ranked[i].id = set->items[i].id;
+    ranked[i].score = set->items[i].score;
+  }
+  *output = ranked;
+  return YAP_V2_OK;
+}
+
 int YAP_V2_query_execute_with_ann(const YAP_V2_SEARCH_SNAPSHOT *snapshot,
                                   const YAP_V2_QUERY_SEGMENT *segments,
                                   size_t segment_count,
@@ -613,14 +629,11 @@ int YAP_V2_query_execute_with_ann(const YAP_V2_SEARCH_SNAPSHOT *snapshot,
       (request->query.data == NULL || request->query.len == 0U)) return YAP_V2_INVALID_ARGUMENT;
   if ((request->mode == YAP_V2_SEARCH_VECTOR || request->mode == YAP_V2_SEARCH_HYBRID) &&
       (request->query_vector == NULL || request->query_dimensions == 0U)) return YAP_V2_INVALID_ARGUMENT;
-  status = candidate_set_init(&lexical, request->candidate_k);
-  if (status == YAP_V2_OK) status = candidate_set_init(&vector, request->candidate_k);
-  lexical_rrf = (YAP_HYBRID_CANDIDATE *)calloc(request->candidate_k, sizeof(*lexical_rrf));
-  vector_rrf = (YAP_HYBRID_CANDIDATE *)calloc(request->candidate_k, sizeof(*vector_rrf));
-  fused = (YAP_HYBRID_HIT *)calloc(request->top_k, sizeof(*fused));
-  if (status != YAP_V2_OK || lexical_rrf == NULL || vector_rrf == NULL || fused == NULL) {
-    status = YAP_V2_ALLOCATION_FAILED; goto done;
-  }
+  if (request->mode != YAP_V2_SEARCH_VECTOR)
+    status = candidate_set_init(&lexical, request->candidate_k);
+  if (status == YAP_V2_OK && request->mode != YAP_V2_SEARCH_LEXICAL)
+    status = candidate_set_init(&vector, request->candidate_k);
+  if (status != YAP_V2_OK) { status = YAP_V2_ALLOCATION_FAILED; goto done; }
   if (request->mode != YAP_V2_SEARCH_VECTOR)
     status = collect_lexical(snapshot, segments, segment_count, &stats->lexical,
                              request, &lexical);
@@ -628,17 +641,12 @@ int YAP_V2_query_execute_with_ann(const YAP_V2_SEARCH_SNAPSHOT *snapshot,
     status = collect_vector(snapshot, segments, segment_count, ann_corpus, ann_plan,
                             request, &vector, query_stats);
   if (status != YAP_V2_OK) goto done;
-  qsort(lexical.items, lexical.count, sizeof(*lexical.items), candidate_compare);
-  qsort(vector.items, vector.count, sizeof(*vector.items), candidate_compare);
-  for (i = 0U; i < lexical.count; i++) {
-    lexical_rrf[i].id = lexical.items[i].id;
-    lexical_rrf[i].score = lexical.items[i].score;
-  }
-  for (i = 0U; i < vector.count; i++) {
-    vector_rrf[i].id = vector.items[i].id;
-    vector_rrf[i].score = vector.items[i].score;
-  }
-  if (lexical.count + vector.count == 0U) { *hit_count = 0U; goto done; }
+  if (lexical.count == 0U && vector.count == 0U) { *hit_count = 0U; goto done; }
+  status = rank_candidates(&lexical, &lexical_rrf);
+  if (status == YAP_V2_OK) status = rank_candidates(&vector, &vector_rrf);
+  if (status != YAP_V2_OK) goto done;
+  fused = calloc(request->top_k, sizeof(*fused));
+  if (fused == NULL) { status = YAP_V2_ALLOCATION_FAILED; goto done; }
   status = YAP_Hybrid_fuse_rrf(lexical_rrf, lexical.count, vector_rrf, vector.count,
                                request->mode == YAP_V2_SEARCH_VECTOR ? 0.0 : request->lexical_weight,
                                request->mode == YAP_V2_SEARCH_LEXICAL ? 0.0 : request->vector_weight,
