@@ -1,4 +1,5 @@
 #include "components/yappo_lexical_v2.h"
+#include "common/yappo_crc32c.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -22,18 +23,6 @@ static uint64_t get_u64(const unsigned char *data) {
   for (i = 0U; i < 8U; i++)
     value |= (uint64_t)data[i] << (i * 8U);
   return value;
-}
-
-static uint32_t crc32c(const unsigned char *data, size_t len) {
-  uint32_t crc = UINT32_MAX;
-  size_t i;
-  unsigned int bit;
-  for (i = 0U; i < len; i++) {
-    crc ^= data[i];
-    for (bit = 0U; bit < 8U; bit++)
-      crc = (crc & 1U) != 0U ? (crc >> 1) ^ UINT32_C(0x82f63b78) : crc >> 1;
-  }
-  return ~crc;
 }
 
 static int range_valid(size_t offset, size_t bytes, size_t size) {
@@ -77,7 +66,7 @@ static int map_component(const char *path, uint32_t type, uint64_t expected_gene
     munmap(map, (size_t)info.st_size);
     return status == YAP_V2_OK ? YAP_V2_INVALID_FORMAT : status;
   }
-  if (crc32c(map + YAP_V2_FILE_HEADER_BYTES, (size_t)header.payload_bytes) !=
+  if (YAP_crc32c(map + YAP_V2_FILE_HEADER_BYTES, (size_t)header.payload_bytes) !=
       header.payload_crc32c) {
     munmap(map, (size_t)info.st_size);
     return YAP_V2_CHECKSUM_MISMATCH;

@@ -1,4 +1,5 @@
 #include "query/yappo_ann_corpus_v2.h"
+#include "common/yappo_crc32c.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -84,19 +85,6 @@ static uint64_t get_u64_le(const unsigned char *input) {
   size_t i;
   for (i = 0U; i < 8U; i++) value |= (uint64_t)input[i] << (i * 8U);
   return value;
-}
-
-static uint32_t crc32c(const unsigned char *data, size_t len) {
-  uint32_t crc = UINT32_MAX;
-  size_t i;
-  for (i = 0U; i < len; i++) {
-    uint32_t current = (crc ^ data[i]) & 0xffU;
-    unsigned int bit;
-    for (bit = 0U; bit < 8U; bit++)
-      current = (current >> 1U) ^ ((current & 1U) ? UINT32_C(0x82f63b78) : 0U);
-    crc = (crc >> 8U) ^ current;
-  }
-  return ~crc;
 }
 
 static int join_path(char *output, size_t capacity, const char *left, const char *right) {
@@ -349,7 +337,7 @@ int YAP_V2_ann_corpus_save_cache(const char *index_dir,
   header.file_type = YAP_V2_FILE_ANN_BASE;
   header.generation = corpus->generation;
   header.payload_bytes = payload_bytes;
-  header.payload_crc32c = crc32c(payload, payload_bytes);
+  header.payload_crc32c = YAP_crc32c(payload, payload_bytes);
   status = YAP_V2_file_header_encode(&header, file_data);
   if (status != YAP_V2_OK || write_file(meta_tmp, file_data, file_bytes) != 0) {
     status = YAP_V2_IO_ERROR; goto done;
@@ -407,7 +395,7 @@ int YAP_V2_ann_corpus_load_cache(const char *index_dir,
   }
   payload = file_data + YAP_V2_FILE_HEADER_BYTES;
   payload_bytes = (size_t)header.payload_bytes;
-  if (crc32c(payload, payload_bytes) != header.payload_crc32c ||
+  if (YAP_crc32c(payload, payload_bytes) != header.payload_crc32c ||
       get_u32_le(payload) != YAP_V2_ANN_CACHE_PAYLOAD_VERSION) {
     status = YAP_V2_CHECKSUM_MISMATCH; goto done;
   }
