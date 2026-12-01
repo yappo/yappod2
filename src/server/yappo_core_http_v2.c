@@ -6,7 +6,19 @@
 #include <string.h>
 #include <strings.h>
 
-#include "server/yappo_http_v2.h"
+const YAP_V2_CORE_ROUTE YAP_V2_core_routes[YAP_V2_CORE_ROUTE_COUNT] = {
+  [YAP_V2_CORE_READY] = {"/health/ready", "GET", 0},
+  [YAP_V2_CORE_SEARCH] = {"/v2/search", "QUERY", YAP_V2_HTTP_SEARCH},
+  [YAP_V2_CORE_RETRIEVE] = {"/v2/retrieve", "QUERY", YAP_V2_HTTP_RETRIEVE},
+  [YAP_V2_CORE_INGEST] = {"/v2/documents:batch", "POST", YAP_V2_HTTP_INGEST}
+};
+
+static YAP_V2_CORE_ROUTE_ID find_route(const char *target) {
+  YAP_V2_CORE_ROUTE_ID id;
+  for (id = YAP_V2_CORE_READY; id < YAP_V2_CORE_ROUTE_COUNT; id++)
+    if (strcmp(target, YAP_V2_core_routes[id].path) == 0) return id;
+  return YAP_V2_CORE_UNKNOWN;
+}
 
 typedef struct {
   unsigned char *data;
@@ -133,6 +145,7 @@ int YAP_V2_core_http_parse_head(const unsigned char *input, size_t input_bytes,
     free(copy);
     return YAP_V2_CORE_HTTP_INVALID;
   }
+  request->route = find_route(request->target);
   cursor = line_end + 2;
   while (*cursor != '\0') {
     char *colon, *value;
@@ -233,7 +246,7 @@ int YAP_V2_core_http_read_request(FILE *stream, size_t max_body_bytes,
   status = YAP_V2_core_http_parse_head(head, used, request);
   free(head);
   if (status != YAP_V2_CORE_HTTP_OK) return status;
-  request_limit = strcmp(request->target, "/v2/documents:batch") == 0 ?
+  request_limit = request->route == YAP_V2_CORE_INGEST ?
                   max_ingest_body_bytes : max_body_bytes;
   if (request->have_content_length && request->content_length > request_limit)
     return YAP_V2_CORE_HTTP_TOO_LARGE;
@@ -332,8 +345,8 @@ static int build_url(const char *host, int port, const char *target,
 
 int YAP_V2_core_http_client_request(YAP_V2_CORE_HTTP_CLIENT *client,
                                     const char *host, int port,
-                                    uint32_t timeout_ms, const char *method,
-                                    const char *target, const char *authorization,
+                                    uint32_t timeout_ms, YAP_V2_CORE_ROUTE_ID route,
+                                    const char *authorization,
                                     const void *body, size_t body_bytes,
                                     YAP_V2_CORE_HTTP_RESPONSE *response) {
   CURL *curl;
@@ -346,11 +359,11 @@ int YAP_V2_core_http_client_request(YAP_V2_CORE_HTTP_CLIENT *client,
   int result = YAP_V2_CORE_HTTP_IO_ERROR;
   if (client == NULL || client->handle == NULL || host == NULL ||
       port < 1 || port > 65535 || timeout_ms == 0U ||
-      method == NULL || target == NULL || response == NULL ||
+      route <= YAP_V2_CORE_UNKNOWN || route >= YAP_V2_CORE_ROUTE_COUNT || response == NULL ||
       (body_bytes != 0U && body == NULL) ||
-      body_bytes > (strcmp(target, "/v2/documents:batch") == 0 ?
+      body_bytes > (route == YAP_V2_CORE_INGEST ?
                     YAP_V2_HTTP_MAX_INGEST_BODY_BYTES : YAP_V2_HTTP_MAX_BODY_BYTES) ||
-      build_url(host, port, target, url, sizeof(url)) != 0)
+      build_url(host, port, YAP_V2_core_routes[route].path, url, sizeof(url)) != 0)
     return YAP_V2_CORE_HTTP_INVALID_ARGUMENT;
   YAP_V2_core_http_response_free(response);
   curl = (CURL *)client->handle;
@@ -370,7 +383,7 @@ int YAP_V2_core_http_client_request(YAP_V2_CORE_HTTP_CLIENT *client,
   }
   if (curl_easy_setopt(curl, CURLOPT_URL, url) != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) != CURLE_OK ||
-      curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method) != CURLE_OK ||
+      curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, YAP_V2_core_routes[route].method) != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1) != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout_ms) != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, (long)timeout_ms) != CURLE_OK ||

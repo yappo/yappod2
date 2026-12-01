@@ -32,13 +32,35 @@ typedef enum {
   ENDPOINT_SEARCH,
   ENDPOINT_RETRIEVE,
   ENDPOINT_PREPARE,
-  ENDPOINT_INGEST
+  ENDPOINT_INGEST,
+  ENDPOINT_COUNT
 } endpoint_t;
 
+typedef enum { METHODS_GET, METHODS_POST, METHODS_QUERY_POST } method_set_t;
+
 typedef struct {
-  char method[16];
-  char target[256];
-  endpoint_t endpoint;
+  const char *path;
+  method_set_t methods;
+  YAP_V2_CORE_ROUTE_ID core_route;
+} front_route_t;
+
+static const front_route_t routes[ENDPOINT_COUNT] = {
+  [ENDPOINT_LIVE] = {"/health/live", METHODS_GET, YAP_V2_CORE_UNKNOWN},
+  [ENDPOINT_READY] = {"/health/ready", METHODS_GET, YAP_V2_CORE_READY},
+  [ENDPOINT_METRICS] = {"/metrics", METHODS_GET, YAP_V2_CORE_UNKNOWN},
+  [ENDPOINT_SEARCH] = {"/v2/search", METHODS_QUERY_POST, YAP_V2_CORE_SEARCH},
+  [ENDPOINT_RETRIEVE] = {"/v2/retrieve", METHODS_QUERY_POST, YAP_V2_CORE_RETRIEVE},
+  [ENDPOINT_PREPARE] = {"/v2/passages:prepare", METHODS_POST, YAP_V2_CORE_UNKNOWN},
+  [ENDPOINT_INGEST] = {"/v2/documents:batch", METHODS_POST, YAP_V2_CORE_INGEST}
+};
+
+static const char *const allow_methods[] = {
+  [METHODS_GET] = "GET", [METHODS_POST] = "POST", [METHODS_QUERY_POST] = "QUERY, POST"
+};
+
+typedef struct {
+  endpoint_t target_endpoint;
+  endpoint_t endpoint; /* Unknown if the method is not accepted. */
   size_t content_length;
   int have_content_length;
   int json_content_type;
@@ -210,38 +232,29 @@ static int read_line(FILE *stream, char **line_out) {
   return 1;
 }
 
-static endpoint_t endpoint_for(const char *method, const char *target) {
-  if (strcmp(method, "GET") == 0) {
-    if (strcmp(target, "/health/live") == 0) return ENDPOINT_LIVE;
-    if (strcmp(target, "/health/ready") == 0) return ENDPOINT_READY;
-    if (strcmp(target, "/metrics") == 0) return ENDPOINT_METRICS;
-  }
-  if (strcmp(method, "POST") == 0 || strcmp(method, "QUERY") == 0) {
-    if (strcmp(target, "/v2/search") == 0) return ENDPOINT_SEARCH;
-    if (strcmp(target, "/v2/retrieve") == 0) return ENDPOINT_RETRIEVE;
-  }
-  if (strcmp(method, "POST") == 0) {
-    if (strcmp(target, "/v2/passages:prepare") == 0) return ENDPOINT_PREPARE;
-    if (strcmp(target, "/v2/documents:batch") == 0) return ENDPOINT_INGEST;
-  }
+static endpoint_t endpoint_for(const char *target) {
+  endpoint_t endpoint;
+  for (endpoint = ENDPOINT_LIVE; endpoint < ENDPOINT_COUNT; endpoint++)
+    if (strcmp(target, routes[endpoint].path) == 0) return endpoint;
   return ENDPOINT_UNKNOWN;
 }
 
-static int is_known_target(const char *target) {
-  return strcmp(target, "/health/live") == 0 || strcmp(target, "/health/ready") == 0 ||
-         strcmp(target, "/metrics") == 0 || strcmp(target, "/v2/search") == 0 ||
-         strcmp(target, "/v2/retrieve") == 0 ||
-         strcmp(target, "/v2/passages:prepare") == 0 ||
-         strcmp(target, "/v2/documents:batch") == 0;
+static int accepts_method(endpoint_t endpoint, const char *method) {
+  if (endpoint == ENDPOINT_UNKNOWN) return 0;
+  if (routes[endpoint].methods == METHODS_QUERY_POST)
+    return strcmp(method, "QUERY") == 0 || strcmp(method, "POST") == 0;
+  return strcmp(method, allow_methods[routes[endpoint].methods]) == 0;
 }
 
 static int parse_request_line(const char *line, http_request_t *request) {
-  char version[32], trailing;
+  char method[16], target[256], version[32], trailing;
   memset(request, 0, sizeof(*request));
-  if (sscanf(line, "%15s %255s %31s %c", request->method, request->target,
+  if (sscanf(line, "%15s %255s %31s %c", method, target,
              version, &trailing) != 3 ||
       (strcmp(version, "HTTP/1.1") != 0 && strcmp(version, "HTTP/1.0") != 0)) return -1;
-  request->endpoint = endpoint_for(request->method, request->target);
+  request->target_endpoint = endpoint_for(target);
+  request->endpoint = accepts_method(request->target_endpoint, method) ?
+                      request->target_endpoint : ENDPOINT_UNKNOWN;
   return 0;
 }
 
@@ -394,10 +407,6 @@ static int core_roundtrip(worker_t *worker, endpoint_t endpoint,
                           const unsigned char *body, size_t body_bytes,
                           const char *authorization,
                           core_result_t *result) {
-  const char *method = endpoint == ENDPOINT_INGEST ? "POST" : "QUERY";
-  const char *target = endpoint == ENDPOINT_SEARCH ? "/v2/search" :
-                       endpoint == ENDPOINT_RETRIEVE ? "/v2/retrieve" :
-                       "/v2/documents:batch";
   YAP_V2_CORE_HTTP_RESPONSE response;
   memset(result, 0, sizeof(*result));
   YAP_V2_core_http_response_init(&response);
@@ -406,7 +415,7 @@ static int core_roundtrip(worker_t *worker, endpoint_t endpoint,
                                       endpoint == ENDPOINT_INGEST ?
                                       runtime_policy.ingest_timeout_ms :
                                       runtime_policy.request_timeout_ms,
-                                      method, target,
+                                      routes[endpoint].core_route,
                                       endpoint == ENDPOINT_INGEST ? authorization : NULL,
                                       body, body_bytes, &response) != YAP_V2_CORE_HTTP_OK)
     return -1;
@@ -425,7 +434,7 @@ static int core_ready(worker_t *worker, YAP_V2_OPERATIONAL_STATE *state) {
   if (YAP_V2_core_http_client_request(&worker->core_client,
                                       worker->core_host, worker->core_port,
                                       runtime_policy.request_timeout_ms,
-                                      "GET", "/health/ready", NULL, NULL, 0U,
+                                      routes[ENDPOINT_READY].core_route, NULL, NULL, 0U,
                                       &response) == YAP_V2_CORE_HTTP_OK &&
       response.status == 200) {
     ready = state == NULL ||
@@ -473,21 +482,8 @@ static YAP_V2_OBSERVE_OPERATION observe_operation(endpoint_t endpoint) {
          YAP_V2_OBSERVE_RETRIEVE : YAP_V2_OBSERVE_INGEST;
 }
 
-static const char *allow_for_target(const char *target) {
-  if (strcmp(target, "/v2/search") == 0 || strcmp(target, "/v2/retrieve") == 0)
-    return "QUERY, POST";
-  if (strcmp(target, "/v2/passages:prepare") == 0 ||
-      strcmp(target, "/v2/documents:batch") == 0)
-    return "POST";
-  if (strcmp(target, "/health/live") == 0 ||
-      strcmp(target, "/health/ready") == 0 ||
-      strcmp(target, "/metrics") == 0)
-    return "GET";
-  return NULL;
-}
-
 static int query_endpoint(endpoint_t endpoint) {
-  return endpoint == ENDPOINT_SEARCH || endpoint == ENDPOINT_RETRIEVE;
+  return routes[endpoint].methods == METHODS_QUERY_POST;
 }
 
 static int send_endpoint_error(FILE *stream, endpoint_t endpoint, int status,
@@ -521,15 +517,14 @@ static int handle_client(FILE *stream, worker_t *worker) {
       reason_phrase(response_status), NULL, query_endpoint(request.endpoint));
   }
   if (request.endpoint == ENDPOINT_UNKNOWN) {
-    int known = is_known_target(request.target);
+    endpoint_t target = request.target_endpoint;
+    int known = target != ENDPOINT_UNKNOWN;
     if (known && request.have_content_length)
       (void)discard_request_body(stream, request.content_length);
     return send_json_error_headers(stream, known ? 405 : 404,
       known ? "method_not_allowed" : "not_found",
       known ? "Method Not Allowed" : "Not Found",
-      known ? allow_for_target(request.target) : NULL,
-      strcmp(request.target, "/v2/search") == 0 ||
-      strcmp(request.target, "/v2/retrieve") == 0);
+      known ? allow_methods[routes[target].methods] : NULL, query_endpoint(target));
   }
   if (request.endpoint == ENDPOINT_LIVE || request.endpoint == ENDPOINT_READY ||
       request.endpoint == ENDPOINT_METRICS) {
