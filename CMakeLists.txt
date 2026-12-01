@@ -74,6 +74,7 @@ endforeach()
 unset(CMAKE_REQUIRED_INCLUDES)
 
 set(YAPPOD_COMMON_SOURCES
+  ${SRC_DIR}/common/yappo_crc32c.c
   ${SRC_DIR}/common/yappo_io.c
   ${SRC_DIR}/common/yappo_net.c
   ${SRC_DIR}/common/yappo_types_v2.c
@@ -376,6 +377,12 @@ if(YAPPOD_TESTS_NODAEMON)
   add_test(NAME dependency_smoke COMMAND $<TARGET_FILE:dependency_smoke_test>)
   set_tests_properties(dependency_smoke PROPERTIES LABELS standalone)
 
+  add_yappod_cmocka_test(
+    crc32c
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/common/crc32c_test.c
+    LABEL standalone
+    LIBRARIES yappod_common
+  )
   add_yappod_cmocka_test(
     seek_offset_overflow
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/common/seek_offset_overflow_test.c

@@ -1,4 +1,5 @@
 #include "indexing/yappo_update_wal_v2.h"
+#include "common/yappo_crc32c.h"
 
 #include "common/yappo_types_v2.h"
 
@@ -47,19 +48,6 @@ static uint64_t get_u64(const unsigned char *input) {
   return value;
 }
 
-static uint32_t crc32c_update(uint32_t crc, const unsigned char *data,
-                              size_t length) {
-  size_t i;
-  for (i = 0U; i < length; i++) {
-    unsigned int bit;
-    crc ^= data[i];
-    for (bit = 0U; bit < 8U; bit++)
-      crc = (crc >> 1U) ^
-            (UINT32_C(0x82f63b78) & (uint32_t)-(int32_t)(crc & 1U));
-  }
-  return crc;
-}
-
 static int sync_directory(const char *path) {
   int descriptor = open(path, O_RDONLY | O_DIRECTORY);
   int status = YAP_V2_OK;
@@ -73,7 +61,7 @@ static int write_bytes(FILE *file, const void *data, size_t length,
                        uint32_t *crc, uint64_t *payload_bytes) {
   if (length != 0U && fwrite(data, 1U, length, file) != length)
     return YAP_V2_IO_ERROR;
-  *crc = crc32c_update(*crc, data, length);
+  *crc = YAP_crc32c_extend(*crc, data, length);
   if ((uint64_t)length > UINT64_MAX - *payload_bytes)
     return YAP_V2_OUT_OF_RANGE;
   *payload_bytes += (uint64_t)length;
@@ -110,7 +98,7 @@ int YAP_V2_update_wal_write(
     const YAP_V2_INGEST_OPERATION *operations, size_t operation_count) {
   char path[4096], temporary[4096];
   unsigned char header[WAL_HEADER_BYTES] = {0};
-  uint32_t crc = UINT32_MAX;
+  uint32_t crc = 0U;
   uint64_t payload_bytes = 0U;
   FILE *file = NULL;
   int descriptor = -1, status = YAP_V2_OK, renamed = 0;
@@ -183,7 +171,7 @@ int YAP_V2_update_wal_write(
     put_u64(header + 24U, base_generation + 1U);
     put_u64(header + 32U, (uint64_t)operation_count);
     put_u64(header + 40U, payload_bytes);
-    put_u32(header + 48U, ~crc);
+    put_u32(header + 48U, crc);
     if (fseek(file, 0L, SEEK_SET) != 0 ||
         fwrite(header, 1U, sizeof(header), file) != sizeof(header) ||
         fflush(file) != 0 || fsync(fileno(file)) != 0)
@@ -204,7 +192,7 @@ static int read_exact(FILE *file, void *data, size_t length,
   if ((uint64_t)length > *remaining) return YAP_V2_INVALID_FORMAT;
   if (length != 0U && fread(data, 1U, length, file) != length)
     return YAP_V2_INVALID_FORMAT;
-  *crc = crc32c_update(*crc, data, length);
+  *crc = YAP_crc32c_extend(*crc, data, length);
   *remaining -= (uint64_t)length;
   return YAP_V2_OK;
 }
@@ -229,7 +217,7 @@ int YAP_V2_update_wal_load(const char *index_dir, YAP_V2_UPDATE_WAL *wal) {
   struct stat info;
   FILE *file;
   uint64_t operation_count, payload_bytes, remaining;
-  uint32_t expected_crc, crc = UINT32_MAX;
+  uint32_t expected_crc, crc = 0U;
   size_t i;
   int status = YAP_V2_OK;
   if (index_dir == NULL || wal == NULL ||
@@ -306,7 +294,7 @@ int YAP_V2_update_wal_load(const char *index_dir, YAP_V2_UPDATE_WAL *wal) {
     if (status == YAP_V2_OK && operation->id[0] == '\0')
       status = YAP_V2_INVALID_FORMAT;
   }
-  if (status == YAP_V2_OK && (remaining != 0U || ~crc != expected_crc ||
+  if (status == YAP_V2_OK && (remaining != 0U || crc != expected_crc ||
                               fgetc(file) != EOF))
     status = YAP_V2_INVALID_FORMAT;
 done:

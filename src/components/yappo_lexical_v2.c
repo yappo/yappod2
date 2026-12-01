@@ -1,4 +1,5 @@
 #include "components/yappo_lexical_v2.h"
+#include "common/yappo_crc32c.h"
 
 #include "common/yappo_unicode.h"
 
@@ -73,18 +74,6 @@ static int append_u64(BUFFER *buffer, uint64_t value) {
   return append(buffer, encoded, sizeof(encoded));
 }
 
-static uint32_t crc32c(const unsigned char *data, size_t len) {
-  uint32_t crc = UINT32_MAX;
-  size_t i;
-  unsigned int bit;
-  for (i = 0U; i < len; i++) {
-    crc ^= data[i];
-    for (bit = 0U; bit < 8U; bit++)
-      crc = (crc & 1U) != 0U ? (crc >> 1) ^ UINT32_C(0x82f63b78) : crc >> 1;
-  }
-  return ~crc;
-}
-
 static int fsync_parent(const char *path) {
   char *parent = strdup(path);
   char *slash;
@@ -127,7 +116,7 @@ static int write_component(const char *path, uint32_t file_type, uint64_t genera
   header.file_type = file_type;
   header.generation = generation;
   header.payload_bytes = payload->len;
-  header.payload_crc32c = crc32c(payload->data, payload->len);
+  header.payload_crc32c = YAP_crc32c(payload->data, payload->len);
   status = YAP_V2_file_header_encode(&header, encoded);
   if (status != YAP_V2_OK)
     return status;
