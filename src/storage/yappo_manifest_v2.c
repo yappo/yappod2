@@ -447,7 +447,7 @@ static int fsync_parent(const char *path) {
   return result;
 }
 
-int YAP_V2_manifest_save_atomic(const char *path, const YAP_V2_MANIFEST *manifest) {
+static int save_atomic(const char *path, const YAP_V2_MANIFEST *manifest, int *published) {
   FILE *file = NULL;
   unsigned char *file_data = NULL;
   char *temporary;
@@ -500,13 +500,19 @@ int YAP_V2_manifest_save_atomic(const char *path, const YAP_V2_MANIFEST *manifes
     write_failed = 1;
   }
   file = NULL;
-  if (write_failed || rename(temporary, path) != 0 || fsync_parent(path) != 0) {
+  if (write_failed || rename(temporary, path) != 0) {
     unlink(temporary);
     free(temporary);
     return YAP_V2_IO_ERROR;
   }
+  *published = 1;
   free(temporary);
-  return YAP_V2_OK;
+  return fsync_parent(path) == 0 ? YAP_V2_OK : YAP_V2_IO_ERROR;
+}
+
+int YAP_V2_manifest_save_atomic(const char *path, const YAP_V2_MANIFEST *manifest) {
+  int published = 0;
+  return save_atomic(path, manifest, &published);
 }
 
 int YAP_V2_manifest_publish_next(const char *path, YAP_V2_MANIFEST *manifest) {
@@ -566,12 +572,14 @@ int YAP_V2_manifest_publish_next(const char *path, YAP_V2_MANIFEST *manifest) {
 }
 
 int YAP_V2_manifest_publish_if_generation(const char *path, uint64_t expected_generation,
-                                          YAP_V2_MANIFEST *manifest) {
+                                          YAP_V2_MANIFEST *manifest, int *published) {
   YAP_V2_MANIFEST current;
   char *lock_path;
   size_t length;
   int lock_fd;
   int status;
+  if (published == NULL) return YAP_V2_INVALID_ARGUMENT;
+  *published = 0;
   if (path == NULL || manifest == NULL || expected_generation == UINT64_MAX)
     return YAP_V2_INVALID_ARGUMENT;
   length = strlen(path);
@@ -594,7 +602,7 @@ int YAP_V2_manifest_publish_if_generation(const char *path, uint64_t expected_ge
     status = YAP_V2_CONFLICT;
   if (status == YAP_V2_OK) {
     manifest->generation = expected_generation + 1U;
-    status = YAP_V2_manifest_save_atomic(path, manifest);
+    status = save_atomic(path, manifest, published);
   }
   YAP_V2_manifest_free(&current);
   (void)flock(lock_fd, LOCK_UN);

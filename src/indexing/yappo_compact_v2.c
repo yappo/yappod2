@@ -790,9 +790,8 @@ write_segments:
       index_dir, candidate.generation, &descriptors[i]);
   if (status == YAP_V2_OK)
     status = YAP_V2_manifest_publish_if_generation(
-      manifest_path, current.generation, &candidate);
+      manifest_path, current.generation, &candidate, &published);
   if (status != YAP_V2_OK) { set_error(error, error_size, "compaction publish failed"); goto done; }
-  published = 1;
   status_generation = candidate.generation;
   (void)failpoint("after_publish");
   for (i = 0U; status == YAP_V2_OK && i < range_count; i++) {

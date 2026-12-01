@@ -607,9 +607,16 @@ static void test_wal_replays_unpublished_update(void **state) {
   YAP_V2_update_set_failpoint_for_testing(NULL);
   assert_true(YAP_V2_update_wal_exists(env.tmp_root));
   assert_int_equal(manifest_generation(&env, &segments), 1U);
+  YAP_V2_update_set_failpoint_for_testing("after_first_segment");
+  assert_int_equal(YAP_V2_update_recover(env.tmp_root, error, sizeof(error)), YAP_V2_IO_ERROR);
+  assert_true(YAP_V2_update_wal_exists(env.tmp_root));
+  assert_int_equal(segment_directory_count(&env), 1U);
+  YAP_V2_update_set_failpoint_for_testing(NULL);
   assert_int_equal(YAP_V2_update_recover(env.tmp_root, error, sizeof(error)),
                    YAP_V2_OK);
   assert_false(YAP_V2_update_wal_exists(env.tmp_root));
+  assert_int_equal(manifest_generation(&env, &segments), 2U);
+  assert_int_equal(YAP_V2_update_recover(env.tmp_root, error, sizeof(error)), YAP_V2_OK);
   assert_int_equal(manifest_generation(&env, &segments), 2U);
   assert_int_equal(search_count(&env, "fresh", "wal-doc"), 1U);
   ytest_env_destroy(&env);
