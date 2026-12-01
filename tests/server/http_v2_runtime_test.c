@@ -13,6 +13,8 @@
 #include "test_fs.h"
 #include "config/yappo_config_v2.h"
 #include "server/yappo_http_v2.h"
+#include "server/yappo_search_generation_v2.h"
+#include "indexing/yappo_update_v2.h"
 #include "components/yappo_lexical_v2.h"
 #include "storage/yappo_manifest_v2.h"
 #include "components/yappo_metadata_v2.h"
@@ -260,6 +262,45 @@ static void test_real_search_and_retrieve_runtime(void **state) {
   yyjson_doc_free(document); ytest_env_destroy(&env);
 }
 
+static void test_search_keeps_its_generation_across_publish(void **state) {
+  static const unsigned char deletion[] = "{\"operation\":\"delete\",\"id\":\"doc-fruit\"}\n";
+  YAP_V2_GENERATION_STORE *store;
+  YAP_V2_SEARCH_GENERATION *before, *after;
+  YAP_V2_UPDATE_RESULT update;
+  YAP_V2_QUERY_REQUEST request;
+  YAP_V2_QUERY_HIT hits[2];
+  size_t count;
+  char error[256] = {0};
+  ytest_env_t env;
+  (void)state;
+  assert_int_equal(ytest_env_init(&env), 0);
+  create_index(&env);
+  assert_int_equal(YAP_V2_generation_store_open(env.tmp_root, &store), YAP_V2_OK);
+  before = YAP_V2_generation_acquire(store);
+  YAP_V2_update_result_init(&update);
+  assert_int_equal(YAP_V2_update_ndjson(env.tmp_root, deletion, sizeof(deletion) - 1U,
+                                        &update, error, sizeof(error)), YAP_V2_OK);
+  assert_int_equal(YAP_V2_generation_store_reload(store), YAP_V2_OK);
+  after = YAP_V2_generation_acquire(store);
+  assert_int_equal(YAP_V2_snapshot_generation(YAP_V2_generation_snapshot(before)), 1U);
+  assert_int_equal(YAP_V2_snapshot_generation(YAP_V2_generation_snapshot(after)), 2U);
+  YAP_V2_query_request_init(&request);
+  request.mode = YAP_V2_SEARCH_LEXICAL;
+  request.query = bytes("fresh");
+  request.top_k = 2U;
+  assert_int_equal(YAP_V2_generation_search(after, &request, hits, 2U, &count), YAP_V2_OK);
+  assert_int_equal(count, 0U);
+  assert_int_equal(YAP_V2_generation_search(before, &request, hits, 2U, &count), YAP_V2_OK);
+  assert_int_equal(count, 1U);
+  assert_int_equal(hits[0].id.len, strlen("doc-fruit"));
+  assert_memory_equal(hits[0].id.data, "doc-fruit", hits[0].id.len);
+  YAP_V2_generation_release(before);
+  YAP_V2_generation_release(after);
+  YAP_V2_generation_store_close(store);
+  YAP_V2_update_result_free(&update);
+  ytest_env_destroy(&env);
+}
+
 static void test_runtime_reload_reuses_reorders_and_replaces_segments(void **state) {
   static const char ingest[] =
     "{\"operations\":[{\"operation\":\"upsert\",\"id\":\"doc-live\","
@@ -471,6 +512,7 @@ static void test_ingest_batch_publishes_one_generation(void **state) {
 int main(void) {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_real_search_and_retrieve_runtime),
+    cmocka_unit_test(test_search_keeps_its_generation_across_publish),
     cmocka_unit_test(test_runtime_reload_reuses_reorders_and_replaces_segments),
     cmocka_unit_test(test_ingest_batch_publishes_one_generation),
     cmocka_unit_test(test_ann_base_delta_update_delete_and_rebuild)
