@@ -1,6 +1,5 @@
 import dataclasses
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -17,11 +16,9 @@ from unittest import mock
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "local_files.py"
-SPEC = importlib.util.spec_from_file_location("local_files", MODULE_PATH)
-assert SPEC is not None and SPEC.loader is not None
-local_files = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = local_files
-SPEC.loader.exec_module(local_files)
+with mock.patch.object(sys, "path", [str(MODULE_PATH.parent), *sys.path]):
+    import local_files
+    from embedding_resume import EmbeddingInput, EmbeddingJournal
 
 
 class EmbeddingHandler(BaseHTTPRequestHandler):
@@ -744,43 +741,50 @@ class LocalFilesTest(unittest.TestCase):
         self.assertFalse((directory / ".vectors.work").exists())
 
     def test_embedding_journal_truncates_only_an_incomplete_tail(self):
-        journal = self.base / "vectors.ndjson"
+        directory = self.base / "progress"
+        directory.mkdir()
+        (directory / "progress.json").write_text('{"model":"fixture"}\n', encoding="utf-8")
         entries = [
-            ("doc-1", 0, "first", hashlib.sha256(b"first").hexdigest()),
-            ("doc-1", 1, "second", hashlib.sha256(b"second").hexdigest()),
+            EmbeddingInput("doc-1", 0, "first", hashlib.sha256(b"first").hexdigest()),
+            EmbeddingInput("doc-1", 1, "second", hashlib.sha256(b"second").hexdigest()),
         ]
-        local_files._append_embedding_journal_batch(
-            journal, entries[:1], [[1.0, 0.0, 0.0]], 0
-        )
-        durable_size = journal.stat().st_size
-        with journal.open("ab") as output:
-            output.write(b'{"sequence":1,"document_id":"doc-1"')
-
-        self.assertEqual(local_files._load_embedding_journal(journal, entries, 3), 1)
-        self.assertEqual(journal.stat().st_size, durable_size)
+        # This complete record uses the on-disk format written before the journal was extracted.
+        first_record = (
+            '{"sequence":0,"document_id":"doc-1","ordinal":0,"input_sha256":"'
+            + entries[0].input_sha256 + '","vector":[1.0,0.0,0.0]}\n'
+        ).encode("utf-8")
+        path = directory / "vectors.ndjson"
+        path.write_bytes(first_record + b'{"sequence":1,"document_id":"doc-1"')
+        journal = EmbeddingJournal(directory, {"model": "fixture"}, 3)
+        embed = mock.Mock(return_value=[[0.0, 1.0, 0.0]])
+        journal.resume(entries, 2, embed)
+        embed.assert_called_once_with(["second"])
+        self.assertEqual(path.read_bytes().splitlines(keepends=True)[0], first_record)
+        self.assertEqual(list(journal.vectors()), [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 
     def test_embedding_journal_rejects_middle_corruption_and_input_hash_change(self):
         entries = [
-            ("doc-1", 0, "first", hashlib.sha256(b"first").hexdigest()),
-            ("doc-1", 1, "second", hashlib.sha256(b"second").hexdigest()),
+            EmbeddingInput("doc-1", 0, "first", hashlib.sha256(b"first").hexdigest()),
+            EmbeddingInput("doc-1", 1, "second", hashlib.sha256(b"second").hexdigest()),
         ]
-        journal = self.base / "vectors.ndjson"
-        local_files._append_embedding_journal_batch(
-            journal, entries, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 0
-        )
-        lines = journal.read_bytes().splitlines(keepends=True)
-        journal.write_bytes(lines[0] + b"not-json\n")
+        directory = self.base / "progress"
+        journal = EmbeddingJournal(directory, {}, 3)
+        journal.resume(entries, 2, lambda _: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        path = directory / "vectors.ndjson"
+        original = path.read_bytes()
+        path.write_bytes(b"not-json\n" + original.splitlines(keepends=True)[1])
+        embed = mock.Mock()
         with self.assertRaisesRegex(local_files.LocalFilesError, "invalid JSON"):
-            local_files._load_embedding_journal(journal, entries, 3)
+            journal.resume(entries, 2, embed)
 
-        journal.unlink()
-        local_files._append_embedding_journal_batch(
-            journal, entries, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 0
-        )
-        changed = list(entries)
-        changed[0] = ("doc-1", 0, "changed", hashlib.sha256(b"changed").hexdigest())
+        path.write_bytes(original)
+        changed = [
+            EmbeddingInput("doc-1", 0, "changed", hashlib.sha256(b"changed").hexdigest()),
+            entries[1],
+        ]
         with self.assertRaisesRegex(local_files.LocalFilesError, "does not match"):
-            local_files._load_embedding_journal(journal, changed, 3)
+            journal.resume(changed, 2, embed)
+        embed.assert_not_called()
 
     def test_openai_payload_config_token_usage_log_and_secure_url(self):
         server = self.start_embedding_server()

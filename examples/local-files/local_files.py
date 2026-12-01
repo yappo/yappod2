@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
 from html.parser import HTMLParser
 import ipaddress
 import json
-import math
 import mimetypes
 import os
 from pathlib import Path, PurePosixPath
@@ -29,6 +29,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ElementTree
+
+from embedding_resume import (
+    EmbeddingInput, EmbeddingJournal, input_checkpoints, validated_vector, verify_checkpoint_shards,
+)
+from local_files_storage import FileFailure, LocalFilesError, fsync_directory, sha256_file, write_manifest
 
 try:
     import tomllib
@@ -74,10 +79,6 @@ MARKITDOWN_SUFFIXES = {".pdf", ".docx", ".xlsx", ".xls", ".pptx"}
 TIKA_SUFFIXES = {".doc", ".ppt", ".key", ".pages", ".numbers"}
 
 
-class LocalFilesError(Exception):
-    """Fatal configuration or pipeline error."""
-
-
 class FriendlyArgumentParser(argparse.ArgumentParser):
     """Argument parser that tells the user how to recover from invalid input."""
 
@@ -92,16 +93,6 @@ class FriendlyArgumentParser(argparse.ArgumentParser):
             f"  1. Run `{help_command}` to see the accepted arguments.\n"
             "  2. Correct the command and try again.\n",
         )
-
-
-class FileFailure(Exception):
-    """A recoverable failure for one source file."""
-
-    def __init__(self, code: str, message: str, extractor: Optional[str] = None):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.extractor = extractor
 
 
 @dataclass(frozen=True)
@@ -680,17 +671,6 @@ def _walk_sorted(
     yield from walk(root)
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError as error:
-        raise FileFailure("io_error", str(error)) from error
-    return digest.hexdigest()
-
-
 def _read_limited(path: Path, limit: int) -> bytes:
     try:
         with path.open("rb") as source:
@@ -1006,22 +986,6 @@ class ShardWriter:
         self._close()
 
 
-def _write_manifest(path: Path, value: Mapping[str, Any]) -> None:
-    data = (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    with path.open("wb") as output:
-        output.write(data)
-        output.flush()
-        os.fsync(output.fileno())
-
-
-def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def _failure(relative_path: str, error: FileFailure) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "path": relative_path,
@@ -1178,10 +1142,10 @@ def convert(settings: Settings) -> Dict[str, Any]:
             "failure_count": failures.total_records,
             "failure_shards": failures.descriptors,
         }
-        _write_manifest(stage / "manifest.json", manifest)
-        _fsync_directory(stage)
+        write_manifest(stage / "manifest.json", manifest)
+        fsync_directory(stage)
         os.replace(stage, settings.output_dir)
-        _fsync_directory(settings.output_dir.parent)
+        fsync_directory(settings.output_dir.parent)
         return manifest
     except Exception:
         documents.close()
@@ -1457,10 +1421,10 @@ def prepare_passages(settings: Settings) -> Dict[str, Any]:
         }
         if documents_manifest["total_records"] <= 0:
             raise LocalFilesError("documents manifest is empty")
-        _write_manifest(stage / "manifest.json", manifest)
-        _fsync_directory(stage)
+        write_manifest(stage / "manifest.json", manifest)
+        fsync_directory(stage)
         os.replace(stage, settings.passage_dir)
-        _fsync_directory(settings.passage_dir.parent)
+        fsync_directory(settings.passage_dir.parent)
         return manifest
     except Exception:
         passages.close()
@@ -1632,26 +1596,13 @@ def _post_embedding_json(config: EmbeddingConfig, inputs: Sequence[str]) -> Dict
     return value
 
 
-def _validated_vector(value: Any, dimensions: int) -> List[float]:
-    if not isinstance(value, list) or len(value) != dimensions:
-        raise LocalFilesError(f"embedding vector must contain {dimensions} values")
-    if any(
-        not isinstance(item, (int, float))
-        or isinstance(item, bool)
-        or not math.isfinite(item)
-        for item in value
-    ):
-        raise LocalFilesError("embedding vector contains a non-finite number")
-    return [float(item) for item in value]
-
-
 def _embedding_batch(config: EmbeddingConfig, inputs: Sequence[str]) -> List[List[float]]:
     response = _post_embedding_json(config, inputs)
     if config.provider == "ollama":
         embeddings = response.get("embeddings")
         if not isinstance(embeddings, list) or len(embeddings) != len(inputs):
             raise LocalFilesError("Ollama embedding count does not match input count")
-        return [_validated_vector(value, config.dimensions) for value in embeddings]
+        return [validated_vector(value, config.dimensions) for value in embeddings]
     data = response.get("data")
     if not isinstance(data, list) or len(data) != len(inputs):
         raise LocalFilesError("OpenAI-compatible embedding count does not match input count")
@@ -1668,7 +1619,7 @@ def _embedding_batch(config: EmbeddingConfig, inputs: Sequence[str]) -> List[Lis
             or ordered[index] is not None
         ):
             raise LocalFilesError("embedding response indexes are invalid")
-        ordered[index] = _validated_vector(item.get("embedding"), config.dimensions)
+        ordered[index] = validated_vector(item.get("embedding"), config.dimensions)
     if any(value is None for value in ordered):
         raise LocalFilesError("embedding response has missing indexes")
     return [value for value in ordered if value is not None]
@@ -1691,39 +1642,6 @@ def _validate_hybrid_application_config(settings: Settings, embedding: Embedding
     return _file_sha256_for_manifest(settings.config_path)
 
 
-def _verify_checkpoint_shards(directory: Path, descriptors: Any) -> List[Path]:
-    if not isinstance(descriptors, list) or not descriptors:
-        raise LocalFilesError("embedding checkpoint has no output shards")
-    paths: List[Path] = []
-    for ordinal, descriptor in enumerate(descriptors, 1):
-        name = f"documents-{ordinal:06d}.ndjson"
-        if not isinstance(descriptor, dict) or descriptor.get("path") != name:
-            raise LocalFilesError("embedding checkpoint shard order is invalid")
-        path = directory / name
-        expected_records = descriptor.get("record_count")
-        expected_bytes = descriptor.get("file_bytes")
-        expected_sha = descriptor.get("sha256")
-        try:
-            actual_bytes = path.stat().st_size
-            with path.open("rb") as source:
-                actual_records = 0
-                for line in source:
-                    if not line.strip():
-                        raise LocalFilesError(f"empty NDJSON record in {name}")
-                    actual_records += 1
-            actual_sha = sha256_file(path)
-        except (OSError, FileFailure) as error:
-            raise LocalFilesError(f"cannot verify embedding checkpoint shard: {error}") from error
-        if (
-            actual_records != expected_records
-            or actual_bytes != expected_bytes
-            or actual_sha != expected_sha
-        ):
-            raise LocalFilesError(f"embedding checkpoint shard verification failed: {name}")
-        paths.append(path)
-    return paths
-
-
 def _consume_document_shard_passages(
     document_shard: Path, passage_cursor: _PassageCursor
 ) -> Tuple[int, int]:
@@ -1743,9 +1661,9 @@ def _document_group_inputs(
     document_shard: Path,
     passage_cursor: _PassageCursor,
     embedding: EmbeddingConfig,
-) -> Tuple[List[Tuple[Dict[str, Any], List[Tuple[int, str, str]]]], List[Tuple[str, int, str, str]]]:
-    documents: List[Tuple[Dict[str, Any], List[Tuple[int, str, str]]]] = []
-    entries: List[Tuple[str, int, str, str]] = []
+) -> Tuple[List[Tuple[Dict[str, Any], int]], List[EmbeddingInput]]:
+    documents: List[Tuple[Dict[str, Any], int]] = []
+    entries: List[EmbeddingInput] = []
     for document in _iter_ndjson((document_shard,), "document"):
         document_id = document.get("id")
         if (
@@ -1756,121 +1674,44 @@ def _document_group_inputs(
             raise LocalFilesError("vector input must contain canonical document upserts")
         title = document.get("title")
         title_text = title.strip() if isinstance(title, str) and title.strip() else "none"
-        prepared: List[Tuple[int, str, str]] = []
-        for passage in passage_cursor.take(document_id):
+        passages = passage_cursor.take(document_id)
+        for passage in passages:
             ordinal = int(passage["ordinal"])
             text = str(passage["text"])
             if embedding.prompt_profile == "embeddinggemma":
                 text = f"title: {title_text} | text: {text}"
             input_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            prepared.append((ordinal, text, input_sha))
-            entries.append((document_id, ordinal, text, input_sha))
-        documents.append((document, prepared))
+            entries.append(EmbeddingInput(document_id, ordinal, text, input_sha))
+        documents.append((document, len(passages)))
     return documents, entries
-
-
-def _load_embedding_journal(
-    path: Path,
-    entries: Sequence[Tuple[str, int, str, str]],
-    dimensions: int,
-) -> int:
-    if not path.exists():
-        return 0
-    completed = 0
-    try:
-        with path.open("r+b") as source:
-            while True:
-                line_start = source.tell()
-                line = source.readline()
-                if not line:
-                    break
-                if not line.endswith(b"\n"):
-                    source.truncate(line_start)
-                    source.flush()
-                    os.fsync(source.fileno())
-                    break
-                if completed >= len(entries):
-                    raise LocalFilesError("embedding journal contains unexpected vectors")
-                try:
-                    value = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                    raise LocalFilesError("embedding journal contains invalid JSON") from error
-                document_id, ordinal, _text, input_sha = entries[completed]
-                if (
-                    not isinstance(value, dict)
-                    or value.get("sequence") != completed
-                    or value.get("document_id") != document_id
-                    or value.get("ordinal") != ordinal
-                    or value.get("input_sha256") != input_sha
-                ):
-                    raise LocalFilesError("embedding journal does not match prepared passages")
-                _validated_vector(value.get("vector"), dimensions)
-                completed += 1
-    except OSError as error:
-        raise LocalFilesError(f"cannot read embedding journal: {error}") from error
-    return completed
-
-
-def _append_embedding_journal_batch(
-    path: Path,
-    entries: Sequence[Tuple[str, int, str, str]],
-    vectors: Sequence[Sequence[float]],
-    start: int,
-) -> None:
-    records = []
-    for offset, (entry, vector) in enumerate(zip(entries, vectors)):
-        document_id, ordinal, _text, input_sha = entry
-        records.append(
-            json.dumps(
-                {
-                    "sequence": start + offset,
-                    "document_id": document_id,
-                    "ordinal": ordinal,
-                    "input_sha256": input_sha,
-                    "vector": list(vector),
-                },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ).encode("utf-8") + b"\n"
-        )
-    try:
-        with path.open("ab") as output:
-            output.write(b"".join(records))
-            output.flush()
-            os.fsync(output.fileno())
-        _fsync_directory(path.parent)
-    except OSError as error:
-        raise LocalFilesError(f"cannot append embedding journal: {error}") from error
 
 
 def _write_document_group_from_journal(
     output_dir: Path,
-    journal_path: Path,
-    documents: Sequence[Tuple[Dict[str, Any], List[Tuple[int, str, str]]]],
+    journal: EmbeddingJournal,
+    documents: Sequence[Tuple[Dict[str, Any], int]],
     shard_max_bytes: int,
-    dimensions: int,
 ) -> Tuple[int, int, List[Dict[str, Any]]]:
     writer = ShardWriter(output_dir, "documents", shard_max_bytes)
     passage_count = 0
     try:
-        with journal_path.open("r", encoding="utf-8") as source:
-            for document, passages in documents:
-                vectors: List[List[float]] = []
-                for _passage in passages:
-                    line = source.readline()
-                    if not line:
+        with closing(journal.vectors()) as saved:
+            for document, count in documents:
+                vectors = []
+                for _ in range(count):
+                    vector = next(saved, None)
+                    if vector is None:
                         raise LocalFilesError("embedding journal ended before all passages")
-                    value = json.loads(line)
-                    vectors.append(_validated_vector(value.get("vector"), dimensions))
+                    vectors.append(vector)
                 enriched = dict(document)
                 enriched["vectors"] = vectors
                 writer.write(enriched)
-                passage_count += len(passages)
-            if source.readline():
+                passage_count += count
+            if next(saved, None) is not None:
                 raise LocalFilesError("embedding journal contains extra vectors")
         writer.close()
         return len(documents), passage_count, writer.descriptors
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except OSError as error:
         writer.close()
         raise LocalFilesError(f"cannot finalize embedding journal: {error}") from error
     except Exception:
@@ -1887,36 +1728,10 @@ def _embed_document_group_resumable(
     embedding: EmbeddingConfig,
     expected: Mapping[str, Any],
 ) -> Tuple[int, int, List[Dict[str, Any]]]:
-    progress_path = progress_dir / "progress.json"
-    journal_path = progress_dir / "vectors.ndjson"
-    if progress_dir.exists():
-        try:
-            progress = json.loads(progress_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise LocalFilesError(f"cannot load embedding progress: {error}") from error
-        if not isinstance(progress, dict) or any(progress.get(key) != value for key, value in expected.items()):
-            raise LocalFilesError("embedding progress configuration mismatch")
-    else:
-        progress_dir.mkdir(parents=True)
-        _write_manifest(progress_path, expected)
-        _fsync_directory(progress_dir)
-
+    journal = EmbeddingJournal(progress_dir, expected, embedding.dimensions)
     documents, entries = _document_group_inputs(document_shard, passage_cursor, embedding)
-    completed = _load_embedding_journal(journal_path, entries, embedding.dimensions)
-    while completed < len(entries):
-        batch = entries[completed:completed + embedding.batch_size]
-        vectors = _embedding_batch(embedding, [entry[2] for entry in batch])
-        if len(vectors) != len(batch):
-            raise LocalFilesError("embedding count does not match passage count")
-        _append_embedding_journal_batch(journal_path, batch, vectors, completed)
-        completed += len(batch)
-    return _write_document_group_from_journal(
-        output_dir,
-        journal_path,
-        documents,
-        shard_max_bytes,
-        embedding.dimensions,
-    )
+    journal.resume(entries, embedding.batch_size, lambda inputs: _embedding_batch(embedding, inputs))
+    return _write_document_group_from_journal(output_dir, journal, documents, shard_max_bytes)
 
 
 def _embedding_checkpoint_expected(
@@ -1965,40 +1780,20 @@ def embed_documents(settings: Settings) -> Dict[str, Any]:
     passage_manifest_sha = _file_sha256_for_manifest(passage_manifest_path)
     chunk_config_sha = _file_sha256_for_manifest(settings.config_path)
     work_dir = settings.vector_dir.parent / f".{settings.vector_dir.name}.work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    expected_group_names = {f"input-{ordinal:06d}" for ordinal in range(1, len(document_shards) + 1)}
-    extra_groups = {
-        path.name for path in work_dir.iterdir() if path.is_dir() and path.name.startswith("input-")
-    } - expected_group_names
-    if extra_groups:
-        raise LocalFilesError("embedding checkpoint contains unexpected input shards")
-
+    checkpoints = input_checkpoints(work_dir, len(document_shards))
     passage_cursor = _PassageCursor(passage_shards)
     groups: List[Tuple[Path, Dict[str, Any]]] = []
-    for ordinal, (document_shard, input_descriptor) in enumerate(
-        zip(document_shards, documents_manifest["shards"]), 1
+    for group, document_shard, input_descriptor in zip(
+        checkpoints, document_shards, documents_manifest["shards"]
     ):
-        group_dir = work_dir / f"input-{ordinal:06d}"
-        progress_dir = work_dir / f".input-{ordinal:06d}.progress"
         expected = _embedding_checkpoint_expected(
             input_descriptor,
             passage_manifest_sha,
             chunk_config_sha,
             settings.embedding,
         )
-        checkpoint_path = group_dir / "checkpoint.json"
-        if group_dir.exists():
-            try:
-                checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-                raise LocalFilesError(f"cannot load embedding checkpoint: {error}") from error
-            if not isinstance(checkpoint, dict) or any(
-                checkpoint.get(key) != value for key, value in expected.items()
-            ):
-                raise LocalFilesError(
-                    f"embedding checkpoint configuration mismatch for input shard {ordinal}"
-                )
-            _verify_checkpoint_shards(group_dir, checkpoint.get("output_shards"))
+        checkpoint = group.load(expected)
+        if checkpoint is not None:
             document_count, passage_count = _consume_document_shard_passages(
                 document_shard, passage_cursor
             )
@@ -2006,38 +1801,15 @@ def embed_documents(settings: Settings) -> Dict[str, Any]:
                 checkpoint.get("document_count") != document_count
                 or checkpoint.get("passage_count") != passage_count
             ):
-                raise LocalFilesError(f"embedding checkpoint counts mismatch for input shard {ordinal}")
-            groups.append((group_dir, checkpoint))
-            continue
-
-        temporary_group = Path(tempfile.mkdtemp(prefix=f".input-{ordinal:06d}.finalize.", dir=work_dir))
-        try:
-            document_count, passage_count, descriptors = _embed_document_group_resumable(
-                document_shard,
-                passage_cursor,
-                progress_dir,
-                temporary_group,
-                settings.shard_max_bytes,
-                settings.embedding,
-                expected,
-            )
-            checkpoint = dict(expected)
-            checkpoint.update(
-                {
-                    "document_count": document_count,
-                    "passage_count": passage_count,
-                    "output_shards": descriptors,
-                }
-            )
-            _write_manifest(temporary_group / "checkpoint.json", checkpoint)
-            _fsync_directory(temporary_group)
-            os.replace(temporary_group, group_dir)
-            _fsync_directory(work_dir)
-            shutil.rmtree(progress_dir, ignore_errors=True)
-            groups.append((group_dir, checkpoint))
-        except Exception:
-            shutil.rmtree(temporary_group, ignore_errors=True)
-            raise
+                raise LocalFilesError(f"embedding checkpoint counts mismatch for input shard {group.ordinal}")
+        else:
+            with group.stage() as stage:
+                document_count, passage_count, descriptors = _embed_document_group_resumable(
+                    document_shard, passage_cursor, group.progress_dir, stage,
+                    settings.shard_max_bytes, settings.embedding, expected,
+                )
+                checkpoint = group.publish(stage, expected, document_count, passage_count, descriptors)
+        groups.append((group.directory, checkpoint))
     passage_cursor.finish()
 
     settings.vector_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -2047,7 +1819,7 @@ def embed_documents(settings: Settings) -> Dict[str, Any]:
     documents = ShardWriter(stage, "documents", settings.shard_max_bytes)
     try:
         for group_dir, checkpoint in groups:
-            group_shards = _verify_checkpoint_shards(group_dir, checkpoint["output_shards"])
+            group_shards = verify_checkpoint_shards(group_dir, checkpoint["output_shards"])
             for record in _iter_ndjson(group_shards, "vector document"):
                 documents.write(record)
         documents.close()
@@ -2071,10 +1843,10 @@ def embed_documents(settings: Settings) -> Dict[str, Any]:
             "dimensions": settings.embedding.dimensions,
             "passage_count": passage_manifest["total_records"],
         }
-        _write_manifest(stage / "manifest.json", manifest)
-        _fsync_directory(stage)
+        write_manifest(stage / "manifest.json", manifest)
+        fsync_directory(stage)
         os.replace(stage, settings.vector_dir)
-        _fsync_directory(settings.vector_dir.parent)
+        fsync_directory(settings.vector_dir.parent)
         shutil.rmtree(work_dir, ignore_errors=True)
         return manifest
     except Exception:
@@ -2351,7 +2123,7 @@ def build_index(settings: Settings, target: str) -> Dict[str, Any]:
             generation,
             application_config,
         )
-        _write_manifest(
+        write_manifest(
             index_dir / BUILD_STATE_FILENAME,
             {
                 "schema_version": SCHEMA_VERSION,
@@ -2365,8 +2137,8 @@ def build_index(settings: Settings, target: str) -> Dict[str, Any]:
                 "application_config_sha256": _file_sha256_for_manifest(application_config),
             },
         )
-        _fsync_directory(index_dir)
-        _fsync_directory(index_dir.parent)
+        fsync_directory(index_dir)
+        fsync_directory(index_dir.parent)
         return {
             "schema_version": SCHEMA_VERSION,
             "stage": "build",
