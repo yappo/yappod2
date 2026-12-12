@@ -69,6 +69,30 @@ ctest --test-dir build -R '^(core_http_v2|http_v2_runtime|http_v2_daemon)$' --ou
 ctest --test-dir build -R '^(ann_v2|hybrid_rerank|v2_search_quality)$' --output-on-failure
 ```
 
+## ブラウザー管理画面の確認
+
+`src/app/console/`のHTML、CSS、JavaScriptは、ビルド時に`cmake/EmbedConsole.cmake`で
+`yappod_front`へ組み込みます。画面を変更したらfrontを再ビルドしてください。
+通常のビルド、インストール、CTestにNode.jsやブラウザーは必要ありません。
+`http_v2_daemon`では、無効時の404、配信内容とソースのバイト単位の一致、状態JSON、
+複数のfrontからの集約、core停止時とマニフェストを読み取れない場合の応答を検証します。
+
+実際の画面操作を確認する場合は、Node.js、`playwright-core`、対応するChromiumを使います。
+次の例ではテスト専用のモジュールを一時ディレクトリに置き、既存のブラウザーを指定します。
+
+```sh
+tools_dir="$(mktemp -d)"
+npm install --prefix "$tools_dir" --no-save --ignore-scripts playwright-core@1.61.1
+NODE_PATH="$tools_dir/node_modules" YAPPOD_CHROMIUM=/path/to/chromium \
+  node tests/acceptance/console_browser.cjs build
+```
+
+テストは一時索引とループバックの空きポートを使ってcoreとfrontを2組起動し、
+検索比較、表示対象の切り替え、画面幅320〜1200pxでの配置、停止時の表示を確認します。
+登録先が応答しない場合も、集約中にローカル検索を実行できることを検証します。
+末尾の`build`にはインストール先の`bin`も指定できます。
+環境変数`YAPPOD_CONSOLE_SCREENSHOTS`にディレクトリを指定すると、2種類のデザインで各画面を保存します。
+
 ## exampleのテスト
 
 Python exampleはそれぞれのディレクトリから標準ライブラリの`unittest`で確認できます。

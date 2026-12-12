@@ -62,9 +62,13 @@ static void test_probe_json_and_compaction_status(void **state) {
   assert_non_null(strstr(json, "\"base_search_calls\":0"));
   assert_non_null(strstr(json, "\"small_segment_threshold_bytes\":67108864"));
   YAP_V2_operational_state_init(&merged);
+  merged.generation = 9U;
+  merged.ready = 1;
   assert_int_equal(YAP_V2_operational_state_merge_core_json(
                      &merged, (const unsigned char *)json, json_bytes),
                    YAP_V2_OK);
+  assert_int_equal(merged.generation, 9U);
+  assert_int_equal(merged.search_generation, 7U);
   assert_int_equal(merged.ingest_microbatches, 3U);
   assert_int_equal(merged.ingest_generations_saved, 2U);
   assert_int_equal(merged.maintenance_foreground_deferrals, 4U);
@@ -74,6 +78,52 @@ static void test_probe_json_and_compaction_status(void **state) {
   assert_int_equal(YAP_V2_operational_probe_index(env.tmp_root, &operational, error, sizeof(error)), YAP_V2_OK);
   assert_int_equal(operational.compaction_state, YAP_V2_COMPACTION_UNKNOWN);
   ytest_env_destroy(&env);
+}
+
+static void test_console_distinguishes_load_from_completed_requests(void **state) {
+  YAP_V2_OPERATIONAL_STATE operational;
+  YAP_V2_RUNTIME_POLICY policy;
+  YAP_V2_RUNTIME_LIMITER query = {0}, ingest = {0};
+  const YAP_V2_CONSOLE_SOURCE source = {"127.0.0.1", 18401, 1U, 0U, &query, &ingest};
+  YAP_V2_METRICS metrics;
+  char *json = NULL;
+  size_t json_bytes = 0U;
+  (void)state;
+  YAP_V2_operational_state_init(&operational);
+  operational.generation = 9U;
+  operational.search_generation = 7U;
+  operational.core_ready = 1;
+  operational.core_http_status = 200;
+  operational.ready = 1;
+  YAP_V2_runtime_policy_init(&policy);
+  policy.max_inflight = 4U;
+  policy.max_inflight_bytes = 8192U;
+  assert_int_equal(YAP_V2_runtime_limiter_init(&query, &policy), YAP_V2_OK);
+  policy.max_inflight = 2U;
+  policy.max_inflight_bytes = 65536U;
+  assert_int_equal(YAP_V2_runtime_limiter_init(&ingest, &policy), YAP_V2_OK);
+  assert_int_equal(YAP_V2_runtime_limiter_acquire(&query, 32U), YAP_V2_OK);
+  assert_int_equal(YAP_V2_runtime_limiter_acquire(&ingest, 4096U), YAP_V2_OK);
+  assert_int_equal(YAP_V2_metrics_init(&metrics), YAP_V2_OK);
+  YAP_V2_metrics_record(&metrics, YAP_V2_OBSERVE_SEARCH, 200, 1700U);
+  YAP_V2_metrics_record(&metrics, YAP_V2_OBSERVE_SEARCH, 400, 300U);
+  YAP_V2_metrics_record(&metrics, YAP_V2_OBSERVE_SEARCH, 503, 1000U);
+  assert_int_equal(YAP_V2_console_state_json(&operational, &metrics, &source, &json, &json_bytes),
+                   YAP_V2_OK);
+  assert_non_null(strstr(json, "\"generation\":9"));
+  assert_non_null(strstr(json, "\"search_generation\":7"));
+  assert_non_null(strstr(json, "\"component_bytes\":{}"));
+  assert_non_null(strstr(json, "\"search\":{\"2xx\":1,\"4xx\":1,\"5xx\":1,\"elapsed_us\":3000}"));
+  assert_non_null(strstr(json,
+    "\"query\":{\"requests\":1,\"bytes\":32,\"request_limit\":4,\"byte_limit\":8192}"));
+  assert_non_null(strstr(json,
+    "\"ingest\":{\"requests\":1,\"bytes\":4096,\"request_limit\":2,\"byte_limit\":65536}"));
+  free(json);
+  YAP_V2_metrics_close(&metrics);
+  YAP_V2_runtime_limiter_release(&ingest, 4096U);
+  YAP_V2_runtime_limiter_release(&query, 32U);
+  YAP_V2_runtime_limiter_close(&ingest);
+  YAP_V2_runtime_limiter_close(&query);
 }
 
 typedef struct { YAP_V2_METRICS *metrics; size_t count; } record_context;
@@ -174,6 +224,7 @@ static void test_metrics_are_thread_safe_and_bounded(void **state) {
 int main(void) {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_probe_json_and_compaction_status),
+    cmocka_unit_test(test_console_distinguishes_load_from_completed_requests),
     cmocka_unit_test(test_metrics_are_thread_safe_and_bounded)
   };
   return cmocka_run_group_tests(tests, NULL, NULL);

@@ -2,12 +2,14 @@
 
 #include "config/yappo_config_v2.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <toml.h>
 #include <unistd.h>
 
@@ -187,6 +189,66 @@ static int read_filterable_fields(toml_table_t *metadata, YAP_V2_CONFIG *config,
   return YAP_V2_OK;
 }
 
+static int valid_peer_host(const char *host) {
+  struct in6_addr address;
+  if (strchr(host, ':') != NULL)
+    return inet_pton(AF_INET6, host, &address) == 1;
+  return strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                      "0123456789.-_") == strlen(host);
+}
+
+static int read_console_peers(toml_table_t *daemon, YAP_APPLICATION_CONFIG *config,
+                              char *error, size_t error_size) {
+  static const char *const keys[] = {"name", "host", "port", NULL};
+  toml_array_t *array = toml_array_in(daemon, "console_peers");
+  int count, i;
+  if (!toml_key_exists(daemon, "console_peers")) return YAP_V2_OK;
+  if (array == NULL) {
+    set_error(error, error_size, "daemon.console_peers must be an array of tables");
+    return YAP_V2_INVALID_FORMAT;
+  }
+  count = toml_array_nelem(array);
+  if (count < 0 || (size_t)count > YAP_APPLICATION_MAX_CONSOLE_PEERS) {
+    set_error(error, error_size, "too many daemon.console_peers");
+    return YAP_V2_OUT_OF_RANGE;
+  }
+  for (i = 0; i < count; i++) {
+    toml_table_t *table = toml_table_at(array, i);
+    YAP_CONSOLE_PEER *peer = &config->console_peers[i];
+    uint32_t port = 0U;
+    int j, status;
+    if (table == NULL || !key_allowed(table, keys)) {
+      set_error(error, error_size, "daemon.console_peers[%d] requires name, host and port", i);
+      return YAP_V2_INVALID_FORMAT;
+    }
+    status = read_string(table, "name", peer->name, sizeof(peer->name), 1, error, error_size);
+    if (status != YAP_V2_OK) return status;
+    status = read_string(table, "host", peer->host, sizeof(peer->host), 1, error, error_size);
+    if (status != YAP_V2_OK) return status;
+    status = read_uint32(table, "port", &port, 1U, 65535U, 1, error, error_size);
+    if (status != YAP_V2_OK) return status;
+    peer->port = (uint16_t)port;
+    if (!valid_peer_host(peer->host)) {
+      set_error(error, error_size, "daemon.console_peers[%d].host must be a host name or IP", i);
+      return YAP_V2_INVALID_FORMAT;
+    }
+    if (peer->port == config->front_port && strcasecmp(peer->host, config->front_host) == 0) {
+      set_error(error, error_size, "daemon.console_peers[%d] is the local front", i);
+      return YAP_V2_DUPLICATE;
+    }
+    for (j = 0; j < i; j++) {
+      const YAP_CONSOLE_PEER *other = &config->console_peers[j];
+      if (strcmp(peer->name, other->name) == 0 ||
+          (peer->port == other->port && strcasecmp(peer->host, other->host) == 0)) {
+        set_error(error, error_size, "duplicate daemon.console_peers[%d] name or endpoint", i);
+        return YAP_V2_DUPLICATE;
+      }
+    }
+  }
+  config->console_peer_count = (size_t)count;
+  return YAP_V2_OK;
+}
+
 void YAP_application_config_init(YAP_APPLICATION_CONFIG *config) {
   if (config == NULL) return;
   memset(config, 0, sizeof(*config));
@@ -212,7 +274,8 @@ int YAP_application_config_load(const char *path, YAP_APPLICATION_CONFIG *config
   static const char *const vector_keys[] = {"enabled", "model_id", "dimensions", "metric", NULL};
   static const char *const metadata_keys[] = {"filterable_fields", NULL};
   static const char *const daemon_keys[] = {"run_directory", "core_host", "core_port",
-    "front_host", "front_port", "max_inflight", "max_inflight_bytes",
+    "front_host", "front_port", "console_enabled", "console_peers",
+    "max_inflight", "max_inflight_bytes",
     "front_io_threads", "core_io_threads", "core_search_threads",
     "core_writer_queue_capacity", "core_writer_queue_bytes",
     "request_timeout_ms", "ingest_max_body_bytes", "ingest_timeout_ms", "write_token",
@@ -319,6 +382,11 @@ int YAP_application_config_load(const char *path, YAP_APPLICATION_CONFIG *config
   status = read_uint32(daemon, "front_port", &value, 1U, 65535U, 1, error, error_size);
   if (status != YAP_V2_OK) goto done;
   config->front_port = (uint16_t)value;
+  status = read_boolean(daemon, "console_enabled", &config->console_enabled, 0,
+                        error, error_size);
+  if (status != YAP_V2_OK) goto done;
+  status = read_console_peers(daemon, config, error, error_size);
+  if (status != YAP_V2_OK) goto done;
   value = (uint32_t)config->front_io_threads;
   status = read_uint32(daemon, "front_io_threads", &value, 1U,
                        YAP_APPLICATION_MAX_EXECUTION_THREADS, 0, error, error_size);

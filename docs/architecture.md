@@ -68,7 +68,10 @@ flowchart LR
 - `yappo_compact`はmanifest上の隣接範囲から最終文書と削除標識を集め、その範囲だけを
   新しいsegment群へ置き換えます。
 - `yappod_front`は公開HTTP、認証、処理上限、運用endpointを担当します。検索、取得、登録は
-  `yappod_core`へ転送します。
+  `yappod_core`へ転送します。任意のブラウザー管理画面は`src/app/console/`からfrontへ組み込みます。
+  表示用JSONは`server`で、準備完了確認の情報とfrontのリクエスト集計から作ります。
+  別のfrontを登録した場合は、専用のexecutorでlibcurlのmulti APIを使い、各frontの状態を並行して取得します。
+  検索や更新の転送先には影響しません。
 - `yappod_core`は内部HTTPを検証し、1本のacceptorから複数のlibevent reactorへ接続を分配します。
   reactorは非blockingの増分送受信だけを行い、容量固定の検索executorまたは単一writer executorへ
   処理を渡します。writerは同時到着したHTTP更新を最大10ミリ秒、合計10000操作まで一つの公開世代へ

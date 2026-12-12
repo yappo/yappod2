@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <cmocka.h>
+#include <yyjson.h>
 #include "test_env.h"
 #include "test_fs.h"
 #include "test_http.h"
@@ -120,6 +121,47 @@ static int teardown_tiny_writer_limit(void **state) {
 static int setup_single_worker(void **state) {
   policy_source = "[daemon]\nfront_io_threads=1\ncore_io_threads=1\ncore_search_threads=1\n";
   return setup(state);
+}
+
+static int setup_console(void **state) {
+  policy_source = "[daemon]\nconsole_enabled=true\nfront_io_threads=1\n"
+                  "core_io_threads=1\ncore_search_threads=1\n";
+  return setup(state);
+}
+
+typedef struct {
+  void *local;
+  void *peer;
+} console_pair_t;
+
+static int setup_console_pair(void **state) {
+  console_pair_t *pair = calloc(1U, sizeof(*pair));
+  context_t *peer;
+  char policy[512];
+  int status;
+  if (pair == NULL) return -1;
+  if (setup_console(&pair->peer) != 0) { free(pair); return -1; }
+  peer = pair->peer;
+  (void)snprintf(policy, sizeof(policy),
+    "[daemon]\nconsole_enabled=true\nfront_io_threads=1\ncore_io_threads=1\n"
+    "core_search_threads=1\nconsole_peers=["
+    "{name='east',host='127.0.0.1',port=%d},"
+    "{name='not-a-front',host='127.0.0.1',port=%d}]\n",
+    peer->stack.front_port, peer->stack.core_port);
+  policy_source = policy;
+  status = setup(&pair->local);
+  policy_source = NULL;
+  if (status != 0) { teardown(&pair->peer); free(pair); return -1; }
+  *state = pair;
+  return 0;
+}
+
+static int teardown_console_pair(void **state) {
+  console_pair_t *pair = *state;
+  teardown(&pair->local);
+  teardown(&pair->peer);
+  free(pair);
+  return 0;
 }
 
 static int teardown_single_worker(void **state) {
@@ -284,13 +326,203 @@ static void test_public_and_internal_route_methods(void **state) {
     {"/health/live", "GET", NULL}, {"/health/ready", "GET", "GET"},
     {"/metrics", "GET", NULL}, {"/v2/search", "QUERY, POST", "QUERY"},
     {"/v2/retrieve", "QUERY, POST", "QUERY"}, {"/v2/documents:batch", "POST", "POST"},
-    {"/v2/passages:prepare", "POST", NULL}, {"/unknown", NULL, NULL}
+    {"/v2/passages:prepare", "POST", NULL}, {"/unknown", NULL, NULL},
+    {"/console/", NULL, NULL}, {"/console/console.css", NULL, NULL},
+    {"/console/console.js", NULL, NULL}, {"/console/state.json", NULL, NULL},
+    {"/console/peers.json", NULL, NULL}
   };
   context_t *ctx = *state;
   size_t i;
   for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
     check_route_methods(ctx->stack.front_port, cases[i].path, cases[i].front_allow);
     check_route_methods(ctx->stack.core_port, cases[i].path, cases[i].core_allow);
+  }
+}
+
+static void assert_console_assets(context_t *ctx) {
+  static const struct { const char *route, *source, *type; } assets[] = {
+    {"/console/", "src/app/console/index.html", "text/html"},
+    {"/console/console.css", "src/app/console/console.css", "text/css"},
+    {"/console/console.js", "src/app/console/console.js", "text/javascript"}
+  };
+  size_t i;
+  for (i = 0U; i < sizeof(assets) / sizeof(assets[0]); i++) {
+    char path[PATH_MAX], header[128], *source = NULL, *response, *body;
+    size_t bytes;
+    check_route_methods(ctx->stack.front_port, assets[i].route, "GET");
+    assert_int_equal(ytest_path_join(path, sizeof(path), ctx->env.root_dir, assets[i].source), 0);
+    assert_int_equal(ytest_read_file(path, &source, &bytes), 0);
+    response = get(ctx, assets[i].route);
+    assert_non_null(strstr(response, "200 OK"));
+    assert_true(snprintf(header, sizeof(header), "Content-Type: %s; charset=utf-8\r\n",
+                         assets[i].type) > 0);
+    assert_non_null(strstr(response, header));
+    assert_true(snprintf(header, sizeof(header), "Content-Length: %zu\r\n", bytes) > 0);
+    assert_non_null(strstr(response, header));
+    body = strstr(response, "\r\n\r\n");
+    assert_non_null(body);
+    assert_int_equal(strlen(body + 4U), bytes);
+    assert_memory_equal(body + 4U, source, bytes);
+    free(response);
+    free(source);
+  }
+}
+
+static yyjson_doc *console_json(context_t *ctx, const char *path, const char *status) {
+  char *response = get(ctx, path);
+  char *body = strstr(response, "\r\n\r\n");
+  yyjson_doc *document;
+  assert_non_null(strstr(response, status));
+  assert_non_null(strstr(response, "Content-Type: application/json; charset=utf-8"));
+  assert_non_null(strstr(response, "Cache-Control: no-store"));
+  assert_non_null(body);
+  document = yyjson_read(body + 4U, strlen(body + 4U), 0U);
+  free(response);
+  assert_non_null(document);
+  return document;
+}
+
+static yyjson_doc *console_state(context_t *ctx, const char *status) {
+  return console_json(ctx, "/console/state.json", status);
+}
+
+static void test_console_peers_keep_failures_separate(void **state) {
+  console_pair_t *pair = *state;
+  context_t *peer = pair->peer;
+  yyjson_doc *document = console_json(pair->local, "/console/peers.json", "200 OK");
+  yyjson_val *items = yyjson_doc_get_root(document);
+  yyjson_val *first = yyjson_arr_get_first(items);
+  yyjson_val *remote = yyjson_obj_get(first, "state");
+  assert_int_equal(yyjson_arr_size(items), 2U);
+  assert_true(yyjson_equals_str(yyjson_obj_get(first, "name"), "east"));
+  assert_int_equal(yyjson_get_uint(yyjson_obj_get(first, "port")), peer->stack.front_port);
+  assert_true(yyjson_get_bool(yyjson_obj_get(remote, "ready")));
+  assert_int_equal(yyjson_get_uint(yyjson_obj_get(yyjson_obj_get(remote, "core"), "port")),
+                   peer->stack.core_port);
+  assert_true(yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(items, 1U), "error"), "not_found"));
+  yyjson_doc_free(document);
+
+  ytest_stop_pid_if_alive(peer->stack.core_pid, 100, 20);
+  peer->stack.core_pid = 0;
+  document = console_json(pair->local, "/console/peers.json", "200 OK");
+  items = yyjson_doc_get_root(document);
+  remote = yyjson_obj_get(yyjson_arr_get_first(items), "state");
+  assert_false(yyjson_get_bool(yyjson_obj_get(remote, "ready")));
+  assert_int_equal(yyjson_get_uint(yyjson_obj_get(remote, "generation")), 1U);
+  assert_true(yyjson_is_null(yyjson_obj_get(remote, "search_generation")));
+  assert_true(yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(items, 1U), "error"), "unreachable"));
+  yyjson_doc_free(document);
+  document = console_state(pair->local, "200 OK");
+  assert_int_equal(yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(document), "peer_count")), 2U);
+  yyjson_doc_free(document);
+
+  /* A front disk failure does not hide the core's still-loaded snapshot. */
+  {
+    context_t *local = pair->local;
+    char path[PATH_MAX];
+    yyjson_val *root;
+    assert_int_equal(ytest_path_join(path, sizeof(path), local->env.tmp_root, "manifest.yap2"), 0);
+    assert_int_equal(unlink(path), 0);
+    document = console_state(local, "503 Service Unavailable");
+    root = yyjson_doc_get_root(document);
+    assert_false(yyjson_get_bool(yyjson_obj_get(root, "ready")));
+    assert_true(yyjson_get_bool(yyjson_obj_get(yyjson_obj_get(root, "core"), "ready")));
+    assert_int_equal(yyjson_get_uint(yyjson_obj_get(root, "generation")), 0U);
+    assert_int_equal(yyjson_get_uint(yyjson_obj_get(root, "search_generation")), 1U);
+    yyjson_doc_free(document);
+  }
+}
+
+static void test_read_only_console(void **state) {
+  context_t *ctx = *state;
+  char *response = NULL;
+  yyjson_doc *document;
+  yyjson_val *root, *components, *key, *value, *traffic;
+  uint64_t total = 0U;
+  size_t i, count;
+  assert_console_assets(ctx);
+  check_route_methods(ctx->stack.front_port, "/console/peers.json", "GET");
+  document = console_json(ctx, "/console/peers.json", "200 OK");
+  assert_true(yyjson_is_arr(yyjson_doc_get_root(document)));
+  assert_int_equal(yyjson_arr_size(yyjson_doc_get_root(document)), 0U);
+  yyjson_doc_free(document);
+  check_route_methods(ctx->stack.front_port, "/console/state.json", "GET");
+  check_route_methods(ctx->stack.core_port, "/console/state.json", NULL);
+  check_route_methods(ctx->stack.front_port, "/console/unknown", NULL);
+  response = post(ctx, "/console/state.json", "{}");
+  assert_non_null(strstr(response, "405 Method Not Allowed"));
+  assert_non_null(strstr(response, "Allow: GET\r\n"));
+  free(response);
+  response = NULL;
+  assert_int_equal(ytest_http_send_text(ctx->stack.front_port,
+    "GET /console/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}", &response), 0);
+  assert_non_null(strstr(response, "400 Bad Request"));
+  free(response);
+  response = get(ctx, "/health/ready");
+  assert_non_null(strstr(response, "200 OK"));
+  assert_null(strstr(response, "\"component_bytes\""));
+  assert_null(strstr(response, "\"search_generation\""));
+  assert_null(strstr(response, "\"traffic\""));
+  assert_null(strstr(response, "\"load\""));
+  assert_null(strstr(response, "\"core\""));
+  free(response);
+  response = post(ctx, "/v2/search", "{\"mode\":\"lexical\",\"query\":\"apple\"}");
+  assert_non_null(strstr(response, "200 OK"));
+  free(response);
+  document = console_state(ctx, "200 OK");
+  root = yyjson_doc_get_root(document);
+  assert_true(yyjson_get_bool(yyjson_obj_get(root, "ready")));
+  assert_int_equal(yyjson_get_uint(yyjson_obj_get(root, "generation")), 1U);
+  assert_int_equal(yyjson_get_uint(yyjson_obj_get(root, "search_generation")), 1U);
+  {
+    yyjson_val *core = yyjson_obj_get(root, "core");
+    yyjson_val *load = yyjson_obj_get(core, "load");
+    yyjson_val *queue = yyjson_obj_get(load, "search_queue");
+    assert_int_equal(yyjson_get_uint(yyjson_obj_get(core, "http_status")), 200U);
+    assert_int_equal(yyjson_get_uint(yyjson_obj_get(load, "io_threads")), 1U);
+    assert_int_equal(yyjson_get_uint(yyjson_obj_get(queue, "workers")), 1U);
+    assert_true(yyjson_is_uint(yyjson_obj_get(queue, "queued")));
+    assert_true(yyjson_is_uint(yyjson_obj_get(yyjson_obj_get(load, "writer_queue"), "capacity")));
+    assert_true(yyjson_is_uint(yyjson_obj_get(yyjson_obj_get(load, "ingest"), "byte_limit")));
+  }
+  components = yyjson_obj_get(root, "component_bytes");
+  assert_int_equal(yyjson_obj_size(components), 6U);
+  assert_true(yyjson_get_uint(yyjson_obj_get(components, "vectors")) > 0U);
+  yyjson_obj_foreach(components, i, count, key, value) {
+    total += yyjson_get_uint(value);
+  }
+  assert_int_equal(total, yyjson_get_uint(yyjson_obj_get(
+    yyjson_obj_get(root, "segment_health"), "component_file_bytes")));
+  traffic = yyjson_obj_get(root, "traffic");
+  assert_int_equal(yyjson_get_uint(yyjson_obj_get(yyjson_obj_get(traffic, "search"), "2xx")), 1U);
+  assert_int_equal(yyjson_get_uint(yyjson_obj_get(yyjson_obj_get(traffic, "ingest"), "2xx")), 0U);
+  yyjson_doc_free(document);
+
+  /* The console must still explain an unavailable core and show disk data. */
+  ytest_stop_pid_if_alive(ctx->stack.core_pid, 100, 20);
+  ctx->stack.core_pid = 0;
+  document = console_state(ctx, "503 Service Unavailable");
+  root = yyjson_doc_get_root(document);
+  assert_false(yyjson_get_bool(yyjson_obj_get(root, "ready")));
+  assert_int_equal(yyjson_get_uint(yyjson_obj_get(root, "generation")), 1U);
+  assert_true(yyjson_is_null(yyjson_obj_get(root, "search_generation")));
+  assert_true(yyjson_is_null(yyjson_obj_get(yyjson_obj_get(root, "core"), "load")));
+  assert_int_equal(yyjson_obj_size(yyjson_obj_get(root, "component_bytes")), 6U);
+  yyjson_doc_free(document);
+  assert_console_assets(ctx);
+
+  /* An unreadable manifest must not look like a healthy empty index. */
+  {
+    char path[PATH_MAX];
+    assert_int_equal(ytest_path_join(path, sizeof(path), ctx->env.tmp_root, "manifest.yap2"), 0);
+    assert_int_equal(unlink(path), 0);
+    document = console_state(ctx, "503 Service Unavailable");
+    root = yyjson_doc_get_root(document);
+    assert_false(yyjson_get_bool(yyjson_obj_get(root, "ready")));
+    assert_int_equal(yyjson_get_uint(yyjson_obj_get(root, "generation")), 0U);
+    assert_true(yyjson_is_null(yyjson_obj_get(root, "search_generation")));
+    assert_int_equal(yyjson_obj_size(yyjson_obj_get(root, "component_bytes")), 0U);
+    yyjson_doc_free(document);
   }
 }
 
@@ -494,11 +726,21 @@ static void test_memory_limit_rejects_before_body_allocation(void **state) {
 }
 
 static void test_configured_single_worker_serves_requests(void **state) {
+  static const char *const disabled[] = {
+    "/console/", "/console/console.css", "/console/console.js", "/console/state.json",
+    "/console/peers.json"
+  };
   context_t *ctx = *state;
+  size_t i;
   char *response = get(ctx, "/health/ready");
   assert_non_null(strstr(response, "200 OK"));
   assert_non_null(strstr(response, "\"ready\":true"));
   free(response);
+  for (i = 0U; i < sizeof(disabled) / sizeof(disabled[0]); i++) {
+    response = get(ctx, disabled[i]);
+    assert_non_null(strstr(response, "404 Not Found"));
+    free(response);
+  }
   assert_true(ytest_daemon_stack_alive(&ctx->stack));
 }
 
@@ -691,6 +933,9 @@ static void test_foreground_process_lifecycle(void **state) {
 
 int main(void){const struct CMUnitTest tests[]={
   cmocka_unit_test_setup_teardown(test_public_and_internal_route_methods,setup,teardown),
+  cmocka_unit_test_setup_teardown(test_read_only_console,setup_console,teardown),
+  cmocka_unit_test_setup_teardown(test_console_peers_keep_failures_separate,
+                                setup_console_pair,teardown_console_pair),
   cmocka_unit_test_setup_teardown(test_front_core_v2_roundtrip,setup,teardown),
   cmocka_unit_test_setup_teardown(test_core_keeps_connection_for_sequential_requests,setup,teardown),
   cmocka_unit_test_setup_teardown(test_liveness_survives_readiness_failure,setup,teardown),

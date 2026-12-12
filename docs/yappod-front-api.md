@@ -63,6 +63,8 @@
 | `/health/live` | GET | 不要です。 |
 | `/health/ready` | GET | 不要です。 |
 | `/metrics` | GET | 不要です。 |
+| `/console/`、`/console/console.css`、`/console/console.js` | GET | 不要です。`console_enabled = true`の場合のみ有効です。 |
+| `/console/state.json`、`/console/peers.json` | GET | 不要です。`console_enabled = true`の場合のみ有効です。 |
 
 ## 検索条件
 
@@ -437,6 +439,53 @@ coreへ接続でき、検証済みの索引を利用できる場合に、`200`�
 Prometheusのテキスト形式で、リクエスト数、処理時間、処理中の件数とバイト数、マニフェストの世代、
 セグメント数と記録容量、自動コンパクション要否、準備状態、埋め込み状態、コンパクション状態を返します。全メトリクス名、ラベル、バケット、収集例は
 [監視とメトリクス](observability.md)を参照してください。
+
+## ブラウザー管理画面
+
+`[daemon].console_enabled = true`でfrontを起動した場合のみ、以下のパスを利用できます。
+無効時や一覧にないパスは`404`です。有効時に異なるメソッドを使うと`405`と`Allow: GET`を返します。
+GETには本文と`Content-Length`を付けないでください。
+
+| パス | Content-Type（すべてUTF-8） | 内容 |
+|---|---|---|
+| `/console/` | `text/html` | 管理画面です。末尾のスラッシュが必要です。 |
+| `/console/console.css` | `text/css` | 画面のスタイルです。 |
+| `/console/console.js` | `text/javascript` | 状態の表示と検索比較を行います。 |
+| `/console/state.json` | `application/json` | 下記の稼働状況と容量の内訳です。 |
+| `/console/peers.json` | `application/json` | 追加登録したfrontとcoreの状態を一覧で返します。 |
+
+画面ファイルはcoreの準備状態にかかわらずfrontが返します。画面からの検索は通常の
+`POST /v2/search`を使います。条件を変えても、検索を実行するまでリクエストは送りません。
+
+### `GET /console/state.json`
+
+`GET /health/ready`と同じ準備条件で`200`または`503`を返し、その応答の項目に次の情報を追加します。
+この追加は管理画面の応答だけに適用します。frontが索引を読めない場合もcoreの状態を確認します。
+
+| キー | 内容 |
+|---|---|
+| `front` | 接続先frontのI/Oスレッド数`io_threads`と、検索・取得・本文断片準備の処理枠`query`、更新の処理枠`ingest`を返します。各処理枠の`requests`と`bytes`は使用中の件数と本文バイト数、`request_limit`と`byte_limit`は上限です。 |
+| `core` | frontの接続先`host`、`port`、準備完了判定`ready`、内部HTTPの`http_status`、[処理枠とキューの状態](yappod-core-protocol.md#準備完了確認)`load`です。応答がなければ`http_status`は`null`、計測値を取得できなければ`load`は`null`です。 |
+| `peer_count` | このfrontの`console_peers`の登録数です。登録先の状態は含みません。 |
+| `search_generation` | coreの準備完了応答にある検索用の世代です。取得できない場合は`null`です。`generation`はfrontが直前に読んだマニフェストの世代で、更新中は両者が異なることがあります。 |
+| `component_bytes` | `segment_health.component_file_bytes`の種類別内訳です。`terms`、`postings`、`positions`、`documents`、`metadata`、`vectors`、`tombstones`、`ann`のうち、合計が正の種類だけをバイト数で返します。 |
+| `traffic` | front起動後の`search`、`retrieve`（本文断片準備も含む）、`ingest`別に、`2xx`、`4xx`、`5xx`の件数と累積処理時間`elapsed_us`（マイクロ秒）を返します。集計対象は[メトリクスのリクエスト数](observability.md#リクエスト数)と同じです。 |
+
+coreに接続できない場合も、frontが取得できた索引の情報とリクエスト集計を返します。
+索引を読み取れなければ`generation`は`0`、`component_bytes`は`{}`です。
+
+### `GET /console/peers.json`
+
+[登録したfront](operations.md#複数のサーバーを一覧にする)ごとに`GET /console/state.json`を
+1回取得し、登録順の配列を`200`で返します。登録がなければ`[]`です。各要素には`name`、`host`、
+`port`と、次のどちらかを含めます。
+
+- `state`は登録先の管理画面の状態JSONです。登録先のcoreが準備未完了でも、取得できた`503`の状態JSONを返します。
+- `error`は`unreachable`（接続・通信の失敗）、`timeout`（時間超過）、`not_found`（404）、
+  `invalid_response`（応答の形式や状態コードの不一致、本文の上限超過）のいずれかです。
+
+各接続の時間上限は`request_timeout_ms`と3000ミリ秒の小さい方で、本文は1台あたり64 KiBまでです。
+集約処理は実行中1件、待機中1件までです。待ち行列に入らない要求には`503 overloaded`を返します。
 
 ## APIを公開するときの注意
 

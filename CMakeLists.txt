@@ -129,6 +129,7 @@ set(YAPPOD_INDEXING_SOURCES
 )
 
 set(YAPPOD_SERVER_SOURCES
+  ${SRC_DIR}/server/yappo_console_peers_v2.c
   ${SRC_DIR}/server/yappo_observability_v2.c
   ${SRC_DIR}/server/yappo_core_http_v2.c
   ${SRC_DIR}/server/yappo_core_reactor_v2.c
@@ -220,7 +221,18 @@ add_executable(yappo_compact ${SRC_DIR}/app/yappo_compact.c)
 
 add_executable(yappod_core ${SRC_DIR}/app/yappod_core.c)
 
-add_executable(yappod_front ${SRC_DIR}/app/yappod_front.c)
+set(console_dir "${SRC_DIR}/app/console")
+set(console_header "${CMAKE_CURRENT_BINARY_DIR}/generated/app/console_assets.h")
+add_custom_command(
+  OUTPUT "${console_header}"
+  COMMAND ${CMAKE_COMMAND} "-DINPUT_DIR=${console_dir}" "-DOUTPUT=${console_header}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedConsole.cmake"
+  DEPENDS "${console_dir}/index.html" "${console_dir}/console.css" "${console_dir}/console.js"
+          "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedConsole.cmake"
+  VERBATIM
+)
+add_executable(yappod_front ${SRC_DIR}/app/yappod_front.c "${console_header}")
+target_include_directories(yappod_front PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 set(ALL_TARGETS
   search
@@ -352,6 +364,7 @@ if(YAPPOD_TESTS_DAEMON)
     LABEL daemon
     LIBRARIES yappod_components
   )
+  target_link_libraries(http_v2_daemon_test PRIVATE yappod::yyjson)
   add_yappod_cmocka_test(
     v2_daemon_reliability
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/quality/v2_daemon_reliability_test.c
