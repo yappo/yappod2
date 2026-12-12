@@ -32,7 +32,8 @@ coreの待ち受け先は`[daemon].core_host`と`core_port`です。frontは同�
 | 文書更新 | `POST` | `/v2/documents:batch` | UTF-8 JSON |
 | 準備完了確認 | `GET` | `/health/ready` | なし |
 
-`/v2/passages:prepare`、`/health/live`、`/metrics`はcoreへ転送しません。これらはfrontが処理します。
+`/v2/passages:prepare`、`/health/live`、`/metrics`、`/console/`配下のパスはcoreへ転送しません。
+管理画面の`/console/state.json`は、frontが既存の内部`GET /health/ready`で取得した検索用の世代と統計を使います。
 
 既知のパスへ異なるメソッドを送ると、coreは`405 Method Not Allowed`と`Allow`を返します。検索と取得には
 `Allow: QUERY`、更新には`Allow: POST`、準備完了確認には`Allow: GET`を返します。不明なパスは404です。
@@ -134,6 +135,20 @@ coreは保持中のスナップショットとディスク上の運用状態を�
 コンパクション状態が含まれます。`segment_health`は保持中スナップショットとディスク上の世代が
 一致するときにdescriptorから集計し、フィールドの意味は
 [監視とメトリクス](observability.md)の準備完了確認と同じです。
+
+内部の準備完了応答には、core自身の実測値をまとめた`load`も含まれます。取得できないときは
+`null`です。frontは管理画面の`core.load`にだけこの情報を載せます。`load`がないcoreでも準備完了の
+判定は変わりません。
+
+| `load`のキー | 内容 |
+|---|---|
+| `io_threads` | coreが接続処理に使うI/Oスレッド数です。 |
+| `query`、`ingest` | 検索・取得と更新の処理枠です。使用中の件数`requests`、本文バイト数`bytes`、それぞれの上限`request_limit`、`byte_limit`を返します。 |
+| `search_queue`、`writer_queue` | 検索と更新の実行キューです。処理スレッド数`workers`、待ち件数`queued`、容量`capacity`、キューへの投入を拒否した累計件数`rejected`を返します。 |
+
+準備完了確認は検索キューを経由します。キューから取り出された後に計測するので、確認要求自身は
+待ち件数に入りません。処理枠とキューは別々に取得します。更新キューの容量は
+`core_writer_queue_capacity + 1`で、実行中の更新も含めた受付上限と同じです。
 
 ## 処理上限と期限
 

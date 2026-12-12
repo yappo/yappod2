@@ -1,4 +1,7 @@
+#include "app/console_assets.h"
+#include "server/yappo_console_peers_v2.h"
 #include "server/yappo_core_http_v2.h"
+#include "server/yappo_executor_v2.h"
 #include "server/yappo_http_v2.h"
 #include "common/yappo_net.h"
 #include "server/yappo_observability_v2.h"
@@ -33,6 +36,12 @@ typedef enum {
   ENDPOINT_RETRIEVE,
   ENDPOINT_PREPARE,
   ENDPOINT_INGEST,
+  /* Keep the optional routes last so the default lookup stops here. */
+  ENDPOINT_CONSOLE,
+  ENDPOINT_CONSOLE_CSS,
+  ENDPOINT_CONSOLE_JS,
+  ENDPOINT_CONSOLE_STATE,
+  ENDPOINT_CONSOLE_PEERS,
   ENDPOINT_COUNT
 } endpoint_t;
 
@@ -51,7 +60,12 @@ static const front_route_t routes[ENDPOINT_COUNT] = {
   [ENDPOINT_SEARCH] = {"/v2/search", METHODS_QUERY_POST, YAP_V2_CORE_SEARCH},
   [ENDPOINT_RETRIEVE] = {"/v2/retrieve", METHODS_QUERY_POST, YAP_V2_CORE_RETRIEVE},
   [ENDPOINT_PREPARE] = {"/v2/passages:prepare", METHODS_POST, YAP_V2_CORE_UNKNOWN},
-  [ENDPOINT_INGEST] = {"/v2/documents:batch", METHODS_POST, YAP_V2_CORE_INGEST}
+  [ENDPOINT_INGEST] = {"/v2/documents:batch", METHODS_POST, YAP_V2_CORE_INGEST},
+  [ENDPOINT_CONSOLE] = {"/console/", METHODS_GET, YAP_V2_CORE_UNKNOWN},
+  [ENDPOINT_CONSOLE_CSS] = {"/console/console.css", METHODS_GET, YAP_V2_CORE_UNKNOWN},
+  [ENDPOINT_CONSOLE_JS] = {"/console/console.js", METHODS_GET, YAP_V2_CORE_UNKNOWN},
+  [ENDPOINT_CONSOLE_STATE] = {"/console/state.json", METHODS_GET, YAP_V2_CORE_UNKNOWN},
+  [ENDPOINT_CONSOLE_PEERS] = {"/console/peers.json", METHODS_GET, YAP_V2_CORE_UNKNOWN}
 };
 
 static const char *const allow_methods[] = {
@@ -92,6 +106,10 @@ static YAP_V2_COMPACTION_POLICY compaction_policy;
 static YAP_V2_RUNTIME_LIMITER runtime_limiter;
 static YAP_V2_RUNTIME_LIMITER ingest_limiter;
 static YAP_V2_METRICS metrics;
+static const YAP_APPLICATION_CONFIG *console_config;
+static YAP_V2_EXECUTOR peer_executor;
+enum { RESPONSE_DEFERRED = 1 };
+
 static void usage(FILE *output, const char *program) {
   fprintf(output,
           "Usage: %s [--foreground] (--config CONFIG | --index INDEX_DIR --core-host HOST "
@@ -234,7 +252,8 @@ static int read_line(FILE *stream, char **line_out) {
 
 static endpoint_t endpoint_for(const char *target) {
   endpoint_t endpoint;
-  for (endpoint = ENDPOINT_LIVE; endpoint < ENDPOINT_COUNT; endpoint++)
+  const endpoint_t end = console_config != NULL ? ENDPOINT_COUNT : ENDPOINT_CONSOLE;
+  for (endpoint = ENDPOINT_LIVE; endpoint < end; endpoint++)
     if (strcmp(target, routes[endpoint].path) == 0) return endpoint;
   return ENDPOINT_UNKNOWN;
 }
@@ -435,14 +454,29 @@ static int core_ready(worker_t *worker, YAP_V2_OPERATIONAL_STATE *state) {
                                       worker->core_host, worker->core_port,
                                       runtime_policy.request_timeout_ms,
                                       routes[ENDPOINT_READY].core_route, NULL, NULL, 0U,
-                                      &response) == YAP_V2_CORE_HTTP_OK &&
-      response.status == 200) {
-    ready = state == NULL ||
+                                      &response) == YAP_V2_CORE_HTTP_OK) {
+    state->core_http_status = response.status;
+    ready = response.status == 200 &&
             YAP_V2_operational_state_merge_core_json(state, response.body,
                                                       response.body_bytes) == YAP_V2_OK;
   }
+  state->core_ready = ready;
   YAP_V2_core_http_response_free(&response);
   return ready;
+}
+
+static void send_peer_states(void *context) {
+  FILE *stream = context;
+  char *body = NULL;
+  size_t bytes = 0U;
+  if (YAP_V2_console_peers_json(console_config->console_peers,
+                                console_config->console_peer_count,
+                                runtime_policy.request_timeout_ms, &body, &bytes) == YAP_V2_OK)
+    (void)send_response(stream, 200, "application/json; charset=utf-8", body, bytes);
+  else
+    (void)send_json_error(stream, 500, "internal_error", "Internal Server Error");
+  free(body);
+  (void)fclose(stream);
 }
 
 static int handle_operational(FILE *stream, worker_t *worker, endpoint_t endpoint) {
@@ -454,11 +488,38 @@ static int handle_operational(FILE *stream, worker_t *worker, endpoint_t endpoin
   if (endpoint == ENDPOINT_LIVE)
     return send_response(stream, 200, "application/json; charset=utf-8", live,
                          sizeof(live) - 1U);
+  if (endpoint == ENDPOINT_CONSOLE)
+    return send_response(stream, 200, "text/html; charset=utf-8", console_html, sizeof(console_html));
+  if (endpoint == ENDPOINT_CONSOLE_CSS)
+    return send_response(stream, 200, "text/css; charset=utf-8", console_css, sizeof(console_css));
+  if (endpoint == ENDPOINT_CONSOLE_JS)
+    return send_response(stream, 200, "text/javascript; charset=utf-8", console_js, sizeof(console_js));
+  if (endpoint == ENDPOINT_CONSOLE_PEERS) {
+    if (console_config->console_peer_count == 0U)
+      return send_response(stream, 200, "application/json; charset=utf-8", "[]", 2U);
+    /* Transfer the stream to a bounded worker. Slow peers must not occupy front I/O. */
+    if (YAP_V2_executor_try_submit(&peer_executor, send_peer_states, stream) == YAP_V2_OK)
+      return RESPONSE_DEFERRED;
+    return send_json_error(stream, 503, "overloaded", "Service Unavailable");
+  }
   status = YAP_V2_operational_probe_index_with_policy(
     worker->index_dir, &compaction_policy, &state, error, sizeof(error));
-  if (status != YAP_V2_OK || !core_ready(worker, &state)) state.ready = 0;
-  if (endpoint == ENDPOINT_READY) {
-    if (YAP_V2_operational_state_json(&state, "yappod_front", &body, &body_bytes) != YAP_V2_OK)
+  /* The console reports the two processes independently even if disk probing failed. */
+  if ((status == YAP_V2_OK || endpoint == ENDPOINT_CONSOLE_STATE) && !core_ready(worker, &state))
+    state.ready = 0;
+  if (status != YAP_V2_OK) state.ready = 0;
+  if (endpoint == ENDPOINT_READY || endpoint == ENDPOINT_CONSOLE_STATE) {
+    int result;
+    if (endpoint == ENDPOINT_CONSOLE_STATE) {
+      const YAP_V2_CONSOLE_SOURCE source = {
+        worker->core_host, worker->core_port, console_config->front_io_threads,
+        console_config->console_peer_count, &runtime_limiter, &ingest_limiter
+      };
+      result = YAP_V2_console_state_json(&state, &metrics, &source, &body, &body_bytes);
+    } else {
+      result = YAP_V2_operational_state_json(&state, "yappod_front", &body, &body_bytes);
+    }
+    if (result != YAP_V2_OK)
       return send_json_error(stream, 500, "internal_error", "Internal Server Error");
     status = send_response(stream, state.ready ? 200 : 503,
                            "application/json; charset=utf-8", body, body_bytes);
@@ -526,8 +587,7 @@ static int handle_client(FILE *stream, worker_t *worker) {
       known ? "Method Not Allowed" : "Not Found",
       known ? allow_methods[routes[target].methods] : NULL, query_endpoint(target));
   }
-  if (request.endpoint == ENDPOINT_LIVE || request.endpoint == ENDPOINT_READY ||
-      request.endpoint == ENDPOINT_METRICS) {
+  if (routes[request.endpoint].methods == METHODS_GET) {
     if (request.have_content_length)
       return send_json_error(stream, 400, "invalid_request", "Bad Request");
     return handle_operational(stream, worker, request.endpoint);
@@ -619,8 +679,9 @@ static void *run_worker(void *opaque) {
       if (shutdown_requested) break;
       continue;
     }
-    if (YAP_V2_socket_set_deadline(descriptor, runtime_policy.request_timeout_ms) == YAP_V2_OK)
-      (void)handle_client(stream, worker);
+    if (YAP_V2_socket_set_deadline(descriptor, runtime_policy.request_timeout_ms) == YAP_V2_OK &&
+        handle_client(stream, worker) == RESPONSE_DEFERRED)
+      continue;
     YAP_Net_close_stream(&stream, &descriptor);
   }
   return NULL;
@@ -684,6 +745,7 @@ int main(int argc, char **argv) {
     core_port = application.core_port;
     listen_host = application.front_host;
     port = application.front_port;
+    if (application.console_enabled) console_config = &application;
     runtime_policy = application.runtime_policy;
     io_threads = application.front_io_threads;
     writer_queue_capacity = application.core_writer_queue_capacity;
@@ -761,7 +823,10 @@ int main(int argc, char **argv) {
           &workers[clients_opened].core_client) != YAP_V2_CORE_HTTP_OK)
       break;
   }
-  if (clients_opened != io_threads) {
+  YAP_V2_executor_init(&peer_executor);
+  if (clients_opened != io_threads ||
+      (console_config != NULL && console_config->console_peer_count > 0U &&
+       YAP_V2_executor_open(&peer_executor, 1U, 1U) != YAP_V2_OK)) {
     for (i = 0; i < (int)clients_opened; i++)
       YAP_V2_core_http_client_close(&workers[i].core_client);
     (void)close(listen_socket); listen_socket = -1;
@@ -787,6 +852,7 @@ int main(int argc, char **argv) {
     request_shutdown(signal_number);
   }
   for (i = 0; i < (int)started; i++) (void)pthread_join(threads[i], NULL);
+  YAP_V2_executor_close(&peer_executor);
   for (i = 0; i < (int)clients_opened; i++)
     YAP_V2_core_http_client_close(&workers[i].core_client);
   if (listen_socket >= 0) (void)close(listen_socket);

@@ -120,6 +120,8 @@ Yappod2コマンドの共通アプリケーション設定ではセクション�
 | `core_port` | 整数 | 1〜65535 | search-webでは`18401`。Yappod2コマンドではなし | Yappod2サーバーでは必須 | frontからcoreへ検索や更新を依頼する内部HTTP/1.1ポートです。外部クライアントには公開しません。 |
 | `front_host` | 文字列 | 1〜255バイトのホスト名またはIPアドレス | search-webでは`127.0.0.1`。Yappod2コマンドではなし | Yappod2サーバーでは必須 | frontの待ち受け先であり、search-webサーバーの接続先です。アプリケーションTOMLを使わず`--index`だけでfrontを起動した場合は待ち受けホストを指定できません。 |
 | `front_port` | 整数 | 1〜65535 | search-webでは`18400`。Yappod2コマンドではなし | Yappod2サーバーでは必須 | frontのHTTPポートです。 |
+| `console_enabled` | 真偽値 | `true`、`false` | `false` | 任意 | `true`の場合のみ、frontが同じポートで[閲覧専用の管理画面](operations.md#ブラウザー管理画面)と表示用データを提供します。サーバー専用の設定です。 |
+| `console_peers` | テーブルの配列 | 最大16件。各要素に`name`、`host`、`port`が必須 | `[]` | 任意 | [同じ管理画面で確認する別のfront](operations.md#複数のサーバーを一覧にする)を登録します。この設定だけでは管理画面は有効になりません。 |
 | `front_io_threads` | 整数 | 1〜1024 | `16` | 任意 | frontが公開接続の受付、要求の読み書き、coreへの転送に使用するI/Oスレッド数です。 |
 | `core_io_threads` | 整数 | 1〜1024 | `16` | 任意 | coreが内部接続の受付と要求の読み書きに使用するI/Oスレッド数です。検索計算数とは独立しています。 |
 | `core_search_threads` | 整数 | 1〜1024 | `16` | 任意 | coreの上限付き検索queueを処理するcompute worker数です。検索、取得、本文断片準備を実行します。 |

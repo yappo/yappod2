@@ -120,9 +120,13 @@ int YAP_V2_operational_probe_index_with_policy(
       saturated_add(state->passage_records, segment->passage_count);
     state->tombstone_records =
       saturated_add(state->tombstone_records, segment->tombstone_count);
-    for (j = 0U; j < segment->component_count; j++)
-      segment_bytes = saturated_add(
-        segment_bytes, segment->components[j].file_bytes);
+    for (j = 0U; j < segment->component_count; j++) {
+      const YAP_V2_COMPONENT_DESCRIPTOR *component = &segment->components[j];
+      /* The manifest validator bounds file_type to the segment component types. */
+      uint64_t *bytes = &state->component_bytes[component->file_type];
+      *bytes = saturated_add(*bytes, component->file_bytes);
+      segment_bytes = saturated_add(segment_bytes, component->file_bytes);
+    }
     state->component_file_bytes =
       saturated_add(state->component_file_bytes, segment_bytes);
     if (i == 0U || segment_bytes < state->smallest_segment_bytes)
@@ -159,8 +163,103 @@ int YAP_V2_operational_probe_index(
     index_dir, &policy, state, error, error_size);
 }
 
-int YAP_V2_operational_state_json(const YAP_V2_OPERATIONAL_STATE *state, const char *service,
-                                  char **json, size_t *json_bytes) {
+typedef struct {
+  const YAP_V2_CONSOLE_SOURCE *source;
+  YAP_V2_INFLIGHT query, ingest;
+  uint64_t requests[YAP_V2_OBSERVE_OPERATION_COUNT][3];
+  uint64_t elapsed[YAP_V2_OBSERVE_OPERATION_COUNT];
+} console_snapshot_t;
+
+static int add_inflight(yyjson_mut_doc *document, yyjson_mut_val *parent,
+                        const char *name, const YAP_V2_INFLIGHT *load) {
+  yyjson_mut_val *object = yyjson_mut_obj(document);
+  return object != NULL &&
+         yyjson_mut_obj_add_uint(document, object, "requests", load->requests) &&
+         yyjson_mut_obj_add_uint(document, object, "bytes", load->bytes) &&
+         yyjson_mut_obj_add_uint(document, object, "request_limit", load->request_limit) &&
+         yyjson_mut_obj_add_uint(document, object, "byte_limit", load->byte_limit) &&
+         yyjson_mut_obj_add_val(document, parent, name, object);
+}
+
+static int add_queue(yyjson_mut_doc *document, yyjson_mut_val *parent, const char *name,
+                     const YAP_V2_EXECUTOR_STATE *queue) {
+  yyjson_mut_val *object = yyjson_mut_obj(document);
+  return object != NULL &&
+         yyjson_mut_obj_add_uint(document, object, "workers", queue->worker_threads) &&
+         yyjson_mut_obj_add_uint(document, object, "queued", queue->queued) &&
+         yyjson_mut_obj_add_uint(document, object, "capacity", queue->queue_capacity) &&
+         yyjson_mut_obj_add_uint(document, object, "rejected", queue->rejected) &&
+         yyjson_mut_obj_add_val(document, parent, name, object);
+}
+
+static int add_core_load(yyjson_mut_doc *document, yyjson_mut_val *parent,
+                         const YAP_V2_CORE_LOAD *load) {
+  yyjson_mut_val *object;
+  if (load->io_threads == 0U) return yyjson_mut_obj_add_null(document, parent, "load");
+  object = yyjson_mut_obj(document);
+  return object != NULL &&
+         yyjson_mut_obj_add_uint(document, object, "io_threads", load->io_threads) &&
+         add_inflight(document, object, "query", &load->query) &&
+         add_inflight(document, object, "ingest", &load->ingest) &&
+         add_queue(document, object, "search_queue", &load->search_queue) &&
+         add_queue(document, object, "writer_queue", &load->writer_queue) &&
+         yyjson_mut_obj_add_val(document, parent, "load", object);
+}
+
+static int add_console_fields(yyjson_mut_doc *document, yyjson_mut_val *root,
+                              const YAP_V2_OPERATIONAL_STATE *state,
+                              const console_snapshot_t *snapshot) {
+  static const char *const component_names[] = {
+    [YAP_V2_FILE_TERMS] = "terms", [YAP_V2_FILE_POSTINGS] = "postings",
+    [YAP_V2_FILE_POSITIONS] = "positions", [YAP_V2_FILE_DOCUMENTS] = "documents",
+    [YAP_V2_FILE_METADATA] = "metadata", [YAP_V2_FILE_VECTORS] = "vectors",
+    [YAP_V2_FILE_TOMBSTONES] = "tombstones", [YAP_V2_FILE_ANN] = "ann"
+  };
+  yyjson_mut_val *components = yyjson_mut_obj(document);
+  yyjson_mut_val *traffic = yyjson_mut_obj(document);
+  yyjson_mut_val *front = yyjson_mut_obj(document);
+  yyjson_mut_val *core = yyjson_mut_obj(document);
+  const YAP_V2_CONSOLE_SOURCE *source = snapshot->source;
+  size_t i;
+  if (components == NULL || traffic == NULL || front == NULL || core == NULL) return 0;
+  if (state->core_ready && state->search_generation != 0U) {
+    if (!yyjson_mut_obj_add_uint(document, root, "search_generation",
+                                 state->search_generation)) return 0;
+  } else if (!yyjson_mut_obj_add_null(document, root, "search_generation")) return 0;
+  for (i = 1U; i <= YAP_V2_FILE_ANN; i++) {
+    if (state->component_bytes[i] != 0U &&
+        !yyjson_mut_obj_add_uint(document, components, component_names[i],
+                                 state->component_bytes[i])) return 0;
+  }
+  for (i = 0U; i < YAP_V2_OBSERVE_OPERATION_COUNT; i++) {
+    yyjson_mut_val *operation = yyjson_mut_obj(document);
+    if (operation == NULL ||
+        !yyjson_mut_obj_add_uint(document, operation, "2xx", snapshot->requests[i][0]) ||
+        !yyjson_mut_obj_add_uint(document, operation, "4xx", snapshot->requests[i][1]) ||
+        !yyjson_mut_obj_add_uint(document, operation, "5xx", snapshot->requests[i][2]) ||
+        !yyjson_mut_obj_add_uint(document, operation, "elapsed_us", snapshot->elapsed[i]) ||
+        !yyjson_mut_obj_add_val(document, traffic, operation_names[i], operation)) return 0;
+  }
+  return yyjson_mut_obj_add_uint(document, root, "peer_count", source->peer_count) &&
+         yyjson_mut_obj_add_uint(document, front, "io_threads", source->io_threads) &&
+         add_inflight(document, front, "query", &snapshot->query) &&
+         add_inflight(document, front, "ingest", &snapshot->ingest) &&
+         yyjson_mut_obj_add_val(document, root, "front", front) &&
+         yyjson_mut_obj_add_str(document, core, "host", source->core_host) &&
+         yyjson_mut_obj_add_int(document, core, "port", source->core_port) &&
+         yyjson_mut_obj_add_bool(document, core, "ready", state->core_ready != 0) &&
+         (state->core_http_status > 0 ?
+           yyjson_mut_obj_add_int(document, core, "http_status", state->core_http_status) :
+           yyjson_mut_obj_add_null(document, core, "http_status")) &&
+         add_core_load(document, core, &state->core_load) &&
+         yyjson_mut_obj_add_val(document, root, "core", core) &&
+         yyjson_mut_obj_add_val(document, root, "component_bytes", components) &&
+         yyjson_mut_obj_add_val(document, root, "traffic", traffic);
+}
+
+static int render_state_json(const YAP_V2_OPERATIONAL_STATE *state, const char *service,
+                             const YAP_V2_CORE_LOAD *core_load, const console_snapshot_t *snapshot,
+                             char **json, size_t *json_bytes) {
   yyjson_mut_doc *document;
   yyjson_mut_val *root, *embedding, *ann, *compaction, *segment_health;
   yyjson_mut_val *update_pipeline;
@@ -265,7 +364,9 @@ int YAP_V2_operational_state_json(const YAP_V2_OPERATIONAL_STATE *state, const c
         YAP_V2_compaction_state_name(state->compaction_state)) ||
       !yyjson_mut_obj_add_uint(document, compaction, "generation", state->compaction_generation) ||
       !yyjson_mut_obj_add_sint(document, compaction, "updated_at_unix", state->compaction_updated_at_unix) ||
-      !yyjson_mut_obj_add_val(document, root, "compaction", compaction)) {
+      !yyjson_mut_obj_add_val(document, root, "compaction", compaction) ||
+      (core_load != NULL && !add_core_load(document, root, core_load)) ||
+      (snapshot != NULL && !add_console_fields(document, root, state, snapshot))) {
     yyjson_mut_doc_free(document); return YAP_V2_ALLOCATION_FAILED;
   }
   yyjson_mut_doc_set_root(document, root);
@@ -273,6 +374,82 @@ int YAP_V2_operational_state_json(const YAP_V2_OPERATIONAL_STATE *state, const c
   yyjson_mut_doc_free(document);
   if (rendered == NULL) return YAP_V2_ALLOCATION_FAILED;
   *json = rendered; return YAP_V2_OK;
+}
+
+int YAP_V2_operational_state_json(const YAP_V2_OPERATIONAL_STATE *state, const char *service,
+                                  char **json, size_t *json_bytes) {
+  return render_state_json(state, service, NULL, NULL, json, json_bytes);
+}
+
+int YAP_V2_core_state_json(const YAP_V2_OPERATIONAL_STATE *state,
+                           char **json, size_t *json_bytes) {
+  if (state == NULL) return YAP_V2_INVALID_ARGUMENT;
+  return render_state_json(state, "yappod_core", &state->core_load, NULL, json, json_bytes);
+}
+
+int YAP_V2_inflight_snapshot(YAP_V2_RUNTIME_LIMITER *limiter, YAP_V2_INFLIGHT *load) {
+  if (load == NULL) return YAP_V2_INVALID_ARGUMENT;
+  return YAP_V2_runtime_limiter_snapshot(limiter, &load->requests, &load->bytes,
+                                        &load->request_limit, &load->byte_limit);
+}
+
+int YAP_V2_console_state_json(const YAP_V2_OPERATIONAL_STATE *state,
+                              YAP_V2_METRICS *metrics, const YAP_V2_CONSOLE_SOURCE *source,
+                              char **json, size_t *json_bytes) {
+  console_snapshot_t snapshot;
+  int status;
+  if (metrics == NULL || !metrics->initialized || source == NULL || source->core_host == NULL)
+    return YAP_V2_INVALID_ARGUMENT;
+  snapshot.source = source;
+  /* Sample each counter independently. Keep all locks out of JSON rendering. */
+  status = YAP_V2_inflight_snapshot(source->query, &snapshot.query);
+  if (status != YAP_V2_OK) return status;
+  status = YAP_V2_inflight_snapshot(source->ingest, &snapshot.ingest);
+  if (status != YAP_V2_OK) return status;
+  pthread_mutex_lock(&metrics->lock);
+  memcpy(snapshot.requests, metrics->requests, sizeof(snapshot.requests));
+  memcpy(snapshot.elapsed, metrics->latency_microseconds, sizeof(snapshot.elapsed));
+  pthread_mutex_unlock(&metrics->lock);
+  return render_state_json(state, "yappod_front", NULL, &snapshot, json, json_bytes);
+}
+
+static int read_size(yyjson_val *object, const char *key, size_t *target) {
+  yyjson_val *value = yyjson_obj_get(object, key);
+  uint64_t n;
+  if (!yyjson_is_uint(value)) return 0;
+  n = yyjson_get_uint(value);
+  *target = (size_t)n;
+  return *target == n;
+}
+
+static int read_inflight(yyjson_val *object, YAP_V2_INFLIGHT *load) {
+  return yyjson_is_obj(object) &&
+         read_size(object, "requests", &load->requests) &&
+         read_size(object, "bytes", &load->bytes) &&
+         read_size(object, "request_limit", &load->request_limit) &&
+         read_size(object, "byte_limit", &load->byte_limit);
+}
+
+static int read_queue(yyjson_val *object, YAP_V2_EXECUTOR_STATE *queue) {
+  return yyjson_is_obj(object) &&
+         read_size(object, "workers", &queue->worker_threads) &&
+         read_size(object, "queued", &queue->queued) &&
+         read_size(object, "capacity", &queue->queue_capacity) &&
+         read_size(object, "rejected", &queue->rejected);
+}
+
+static void read_core_load(yyjson_val *object, YAP_V2_CORE_LOAD *load) {
+  /* Older cores have no load measurements. Do not present missing values as zeros. */
+  YAP_V2_CORE_LOAD parsed = {0};
+  if (yyjson_is_obj(object) &&
+      read_size(object, "io_threads", &parsed.io_threads) &&
+      read_inflight(yyjson_obj_get(object, "query"), &parsed.query) &&
+      read_inflight(yyjson_obj_get(object, "ingest"), &parsed.ingest) &&
+      read_queue(yyjson_obj_get(object, "search_queue"), &parsed.search_queue) &&
+      read_queue(yyjson_obj_get(object, "writer_queue"), &parsed.writer_queue))
+    *load = parsed;
+  else
+    memset(load, 0, sizeof(*load));
 }
 
 int YAP_V2_operational_state_merge_core_json(YAP_V2_OPERATIONAL_STATE *state,
@@ -321,6 +498,9 @@ int YAP_V2_operational_state_merge_core_json(YAP_V2_OPERATIONAL_STATE *state,
   COPY_UPDATE_UINT("maintenance_foreground_deferrals",
                    maintenance_foreground_deferrals);
 #undef COPY_UPDATE_UINT
+  value = yyjson_obj_get(root, "generation");
+  state->search_generation = yyjson_is_uint(value) ? yyjson_get_uint(value) : 0U;
+  read_core_load(yyjson_obj_get(root, "load"), &state->core_load);
   yyjson_doc_free(document);
   return YAP_V2_OK;
 }

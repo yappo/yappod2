@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="ja" data-style="print">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>稼働状況 — yappod2</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="console.css">
+  <script type="module" src="console.js"></script>
+</head>
+<body>
+  <div class="sheet">
+    <header>
+      <div class="masthead">
+        <h1>yappod<b>2</b></h1>
+        <span class="edition">検索管理</span>
+      </div>
+      <nav aria-label="管理画面">
+        <a href="#status" aria-current="page">稼働状況</a>
+        <a href="#search">検索比較</a>
+        <a href="#storage">索引容量</a>
+      </nav>
+      <select id="style" aria-label="画面のデザイン">
+        <option value="print">校正刷り</option>
+        <option value="terminal">計測端末</option>
+      </select>
+    </header>
+    <noscript>この画面を利用するには JavaScript を有効にしてください。</noscript>
+    <div class="dateline">
+      <span id="host" dir="ltr"></span>
+      <span id="observed" role="status">状態を取得中</span>
+      <button type="button" id="refresh">状態を更新</button>
+    </div>
+    <div id="warning" class="warning" role="alert" hidden></div>
+    <main>
+      <section id="status" aria-label="稼働状況">
+        <div class="heading">
+          <h2>サーバー一覧</h2>
+          <span id="server-note" role="status"></span>
+        </div>
+        <table id="servers">
+          <thead><tr>
+            <th id="site-label" scope="col">表示先</th><th scope="col">サーバー</th>
+            <th scope="col">状態</th><th scope="col">世代</th>
+            <th scope="col">検索枠</th><th scope="col">更新枠</th>
+            <th scope="col">検索待ち</th><th scope="col">更新待ち</th>
+          </tr></thead>
+        </table>
+        <div class="selection">
+          <strong id="selected-site"></strong>
+          <details id="capacity">
+            <summary>処理枠と待ち行列の詳細</summary>
+            <div class="columns">
+              <div><h2>front</h2><dl id="front-load"></dl></div>
+              <div><h2>core</h2><dl id="core-load"></dl></div>
+            </div>
+            <p class="note">処理枠と待ち行列は取得時点の使用数と上限です。検索枠には取得も含み、front では本文の分割も含みます。待ち行列の受付拒否は core 起動後の累計です。</p>
+          </details>
+        </div>
+        <div class="spread">
+          <div class="rail" id="readiness">
+            <h2>検索の受付</h2>
+            <div id="condition" role="status">確認中</div>
+            <dl id="generations"></dl>
+            <p id="difference"></p>
+            <h2>索引の記録数</h2>
+            <dl id="records"></dl>
+            <p>文書と本文断片には旧版も含みます。</p>
+          </div>
+          <div class="lead">
+            <div class="heading">
+              <h2>索引の構成</h2>
+              <a href="#storage">内訳を見る →</a>
+            </div>
+            <div class="volume"></div>
+            <div id="legend"></div>
+            <div class="heading">
+              <h2>リクエスト</h2>
+              <span>front 起動後の累計</span>
+            </div>
+            <table class="traffic">
+              <thead>
+                <tr><th scope="col">処理</th><th scope="col">2xx</th><th scope="col">4xx</th>
+                  <th scope="col">5xx</th><th scope="col">平均時間</th></tr>
+              </thead>
+              <tbody id="traffic"></tbody>
+            </table>
+            <p class="note">平均時間は失敗したリクエストも含みます。</p>
+          </div>
+        </div>
+        <div class="columns">
+          <div><h2>更新と保守</h2><dl id="updates"></dl></div>
+          <div><h2>ベクトル検索</h2><dl id="vectors"></dl></div>
+        </div>
+      </section>
+
+      <section id="search" class="spread" aria-label="検索比較" hidden>
+        <form id="form" class="rail" autocomplete="off">
+          <h2>検索条件</h2>
+          <p id="search-host" hidden></p>
+          <label>検索語<input type="search" id="query" required placeholder="検索語を入力"></label>
+          <div class="pair">
+            <label>対象
+              <select id="scope"><option value="documents">文書</option><option value="passages">本文断片</option></select>
+            </label>
+            <label>上位件数<input id="limit" type="number" value="10" min="1" max="100" required></label>
+          </div>
+          <label>検索方式
+            <select id="mode">
+              <option value="lexical">語彙</option>
+              <option value="hybrid">語彙とベクトル</option>
+              <option value="vector">ベクトル</option>
+            </select>
+          </label>
+          <label>語の一致
+            <select id="operator">
+              <option value="or">いずれかの語（OR）</option>
+              <option value="and">すべての語（AND）</option>
+              <option value="phrase">連続した語（フレーズ）</option>
+            </select>
+          </label>
+          <label hidden>検索ベクトル（JSON 配列）
+            <textarea id="vector" rows="3" spellcheck="false" placeholder="[0.1, 0.2]"></textarea>
+            <span id="vector-hint"></span>
+          </label>
+          <details>
+            <summary>メタデータで絞り込む</summary>
+            <label>フィルター（JSON）
+              <textarea id="filter" rows="4" spellcheck="false" placeholder='{"exists":{"field":"category"}}'></textarea>
+            </label>
+          </details>
+          <button id="run" type="submit">検索する</button>
+        </form>
+        <div class="results">
+          <div class="heading">
+            <h2>検索順位</h2>
+            <button id="pin" type="button" disabled>比較元に固定</button>
+          </div>
+          <div id="query-error" class="warning" role="alert" hidden></div>
+          <p id="notice" role="status">一度検索し、結果を比較元に固定すると、次の検索との順位の違いを確認できます。</p>
+          <div id="comparison" hidden>
+            <strong>比較元</strong>
+            <span id="base-label"></span>
+            <button id="unpin" type="button">解除</button>
+          </div>
+          <div id="current" hidden>
+            <div id="result-title"></div>
+            <p id="result-meta"></p>
+            <p id="compare-note"></p>
+            <details id="conditions">
+              <summary>送信した検索条件（JSON）</summary>
+              <div id="requests"></div>
+            </details>
+            <table id="hits">
+              <thead><tr><th scope="col">順位</th><th scope="col" id="base-rank">比較元</th>
+                <th scope="col" id="item-label">文書</th><th scope="col">
+                  <div class="score">スコア<span>今回</span><span>比較元</span></div>
+                </th></tr></thead>
+              <tbody id="hit-list"></tbody>
+            </table>
+            <details id="missing" hidden>
+              <summary id="missing-title"></summary>
+              <ol id="missing-list"></ol>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <section id="storage" aria-label="索引容量" hidden>
+        <div class="heading">
+          <h2>索引の構成</h2>
+          <select id="storage-site" aria-label="容量を表示するサーバー" hidden></select>
+          <span id="disk-generation"></span>
+        </div>
+        <div class="volume"></div>
+        <table class="storage">
+          <thead><tr><th scope="col">ファイルの種類</th><th scope="col">バイト数</th><th scope="col">構成比</th></tr></thead>
+          <tbody id="files"></tbody>
+        </table>
+        <p class="note">マニフェストが参照するファイルの合計です。設定、マニフェスト、更新ログ、基底 ANN キャッシュなどは含みません。</p>
+        <div class="columns">
+          <div><h2>セグメント</h2><dl id="segments"></dl></div>
+          <div><h2>自動コンパクション</h2><dl id="compaction"></dl></div>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <span>yappod_front　閲覧専用</span>
+      <div><a href="../health/live">生存確認</a><a href="../health/ready">準備状態</a><a href="../metrics">メトリクス</a></div>
+    </footer>
+  </div>
+</body>
+</html>

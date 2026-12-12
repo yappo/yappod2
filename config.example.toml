@@ -22,6 +22,9 @@ core_host = "127.0.0.1"
 core_port = 18401
 front_host = "127.0.0.1"
 front_port = 18400
+# Uncomment only in the server configuration to enable /console/ (default: false).
+# console_enabled = true
+# console_peers = [{ name = "archive", host = "archive.example", port = 18400 }]
 front_io_threads = 16
 core_io_threads = 16
 core_search_threads = 16

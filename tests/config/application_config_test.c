@@ -68,6 +68,79 @@ static void test_loads_shared_config_and_resolves_paths(void **state) {
   assert_int_equal(unlink(path), 0); free(path);
 }
 
+static int load_console_config(const char *options, YAP_APPLICATION_CONFIG *config) {
+  static const char prefix[] =
+    "format_version=2\n[index]\ndirectory='./index'\n"
+    "[tokenizer]\n[chunking]\n[vector]\nenabled=false\n[daemon]\n"
+    "run_directory='./run'\ncore_host='127.0.0.1'\ncore_port=18401\n"
+    "front_host='127.0.0.1'\nfront_port=18400\n";
+  char source[4096], error[256] = {0};
+  char *path;
+  int status = snprintf(source, sizeof(source), "%s%s", prefix, options);
+  assert_true(status > 0 && (size_t)status < sizeof(source));
+  path = write_config(source);
+  status = YAP_application_config_load(path, config, error, sizeof(error));
+  unlink(path);
+  free(path);
+  if (status != YAP_V2_OK) assert_true(error[0] != '\0');
+  return status;
+}
+
+static void test_console_is_opt_in_and_independent_of_index(void **state) {
+  static const char *const options[] = {
+    "", "console_enabled=false\n", "console_enabled=true\n",
+    "console_enabled=true\nconsole_peers=[{name='west',host='::1',port=18402}]\n"
+  };
+  unsigned char baseline[32], fingerprint[32];
+  YAP_APPLICATION_CONFIG config;
+  size_t i;
+  (void)state;
+  for (i = 0U; i < sizeof(options) / sizeof(options[0]); i++) {
+    assert_int_equal(load_console_config(options[i], &config), YAP_V2_OK);
+    assert_int_equal(config.console_enabled, i >= 2U);
+    assert_int_equal(YAP_V2_config_fingerprint(&config.index_config, fingerprint), YAP_V2_OK);
+    if (i == 0U) memcpy(baseline, fingerprint, sizeof(baseline));
+    else assert_memory_equal(baseline, fingerprint, sizeof(baseline));
+  }
+  assert_int_equal(config.console_peer_count, 1U);
+  assert_string_equal(config.console_peers[0].name, "west");
+  assert_string_equal(config.console_peers[0].host, "::1");
+  assert_int_equal(config.console_peers[0].port, 18402U);
+  assert_int_equal(load_console_config("console_enabled='true'\n", &config), YAP_V2_INVALID_FORMAT);
+  assert_int_equal(load_console_config("console_peers=[]\n", &config), YAP_V2_OK);
+  assert_false(config.console_enabled);
+}
+
+static void test_console_rejects_ambiguous_peers(void **state) {
+  static const char *const invalid[] = {
+    "true", "['east']", "[{name='east',host='peer'}]",
+    "[{name='east',host='peer',port=80,extra=1}]",
+    "[{name='east',host='peer/path',port=80}]",
+    "[{name='east',host='peer',port=65536}]",
+    "[{name='local',host='127.0.0.1',port=18400}]",
+    "[{name='east',host='peer',port=80},{name='east',host='peer',port=81}]",
+    "[{name='east',host='peer',port=80},{name='west',host='PEER',port=80}]"
+  };
+  YAP_APPLICATION_CONFIG config;
+  char options[2048];
+  size_t i, used;
+  (void)state;
+  for (i = 0U; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+    (void)snprintf(options, sizeof(options), "console_peers=%s\n", invalid[i]);
+    assert_int_not_equal(load_console_config(options, &config), YAP_V2_OK);
+  }
+  used = (size_t)snprintf(options, sizeof(options), "console_peers=[");
+  for (i = 0U; i <= YAP_APPLICATION_MAX_CONSOLE_PEERS; i++) {
+    int n = snprintf(options + used, sizeof(options) - used,
+                     "{name='peer%zu',host='peer',port=%zu},", i, 18400U + i);
+    assert_true(n > 0 && (size_t)n < sizeof(options) - used);
+    used += (size_t)n;
+  }
+  assert_true(used + 2U < sizeof(options));
+  memcpy(options + used, "]\n", 3U);
+  assert_int_equal(load_console_config(options, &config), YAP_V2_OUT_OF_RANGE);
+}
+
 static void test_rejects_missing_required_table_and_unknown_key(void **state) {
   char *missing = write_config("format_version=2\n[index]\ndirectory='./x'\n");
   char *unknown = write_config(
@@ -214,6 +287,8 @@ static void test_automatic_compaction_defaults_and_ranges(void **state) {
 int main(void) {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_loads_shared_config_and_resolves_paths),
+    cmocka_unit_test(test_console_is_opt_in_and_independent_of_index),
+    cmocka_unit_test(test_console_rejects_ambiguous_peers),
     cmocka_unit_test(test_rejects_missing_required_table_and_unknown_key),
     cmocka_unit_test(test_daemon_fields_do_not_change_index_fingerprint),
     cmocka_unit_test(test_rejects_invalid_ranges_and_removed_schema_version),

@@ -279,8 +279,15 @@ static void run_execution(void *opaque) {
       }
     }
     execution->http_status = execution->result == YAP_V2_OK && state.ready ? 200 : 503;
-    if (YAP_V2_operational_state_json(&state, "yappod_core", &execution->json,
-                                      &execution->json_bytes) != YAP_V2_OK)
+    /* The probe runs on a search worker. Report queued work, not the probe itself. */
+    if (YAP_V2_inflight_snapshot(server->search_limiter, &state.core_load.query) == YAP_V2_OK &&
+        YAP_V2_inflight_snapshot(server->writer_limiter, &state.core_load.ingest) == YAP_V2_OK &&
+        YAP_V2_executor_snapshot(server->search_executor,
+                                 &state.core_load.search_queue) == YAP_V2_OK &&
+        YAP_V2_executor_snapshot(server->writer_executor,
+                                 &state.core_load.writer_queue) == YAP_V2_OK)
+      state.core_load.io_threads = server->reactor_count;
+    if (YAP_V2_core_state_json(&state, &execution->json, &execution->json_bytes) != YAP_V2_OK)
       execution->result = YAP_V2_IO_ERROR;
   } else {
     execution->result = YAP_V2_http_runtime_execute(

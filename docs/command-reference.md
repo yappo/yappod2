@@ -405,6 +405,9 @@ frontは`daemon.front_io_threads`本のI/OスレッドでHTTP/1.xリクエスト
 front自身が処理します。対応するHTTP仕様は[`yappod_front` APIリファレンス](yappod-front-api.md)、メトリクスは
 [監視とメトリクス](observability.md)を参照してください。
 
+`--config`で指定するTOMLの`[daemon]`に`console_enabled = true`を設定すると、
+同じポートで[ブラウザー管理画面](operations.md#ブラウザー管理画面)を使えます。直接指定形式では無効です。
+
 ## 安全な実行順序
 
 初めて作る索引では次の順序で確認します。

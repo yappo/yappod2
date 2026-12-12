@@ -10,11 +10,19 @@
 
 #define YAP_APPLICATION_PATH_BYTES 4096U
 #define YAP_APPLICATION_HOST_BYTES 256U
+#define YAP_APPLICATION_MAX_CONSOLE_PEERS 16U
+#define YAP_APPLICATION_PEER_NAME_BYTES 128U
 #define YAP_APPLICATION_DEFAULT_IO_THREADS 16U
 #define YAP_APPLICATION_DEFAULT_SEARCH_THREADS 16U
 #define YAP_APPLICATION_MAX_EXECUTION_THREADS 1024U
 #define YAP_APPLICATION_DEFAULT_WRITER_QUEUE_BYTES (128U * 1024U * 1024U)
 #define YAP_APPLICATION_MAX_WRITER_QUEUE_BYTES (1024U * 1024U * 1024U)
+
+typedef struct {
+  char name[YAP_APPLICATION_PEER_NAME_BYTES];
+  char host[YAP_APPLICATION_HOST_BYTES];
+  uint16_t port;
+} YAP_CONSOLE_PEER;
 
 typedef struct {
   YAP_V2_CONFIG index_config;
@@ -24,6 +32,9 @@ typedef struct {
   uint16_t core_port;
   char front_host[YAP_APPLICATION_HOST_BYTES];
   uint16_t front_port;
+  int console_enabled;
+  size_t console_peer_count;
+  YAP_CONSOLE_PEER console_peers[YAP_APPLICATION_MAX_CONSOLE_PEERS];
   YAP_V2_RUNTIME_POLICY runtime_policy;
   size_t front_io_threads;
   size_t core_io_threads;
