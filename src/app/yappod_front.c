@@ -588,8 +588,11 @@ static int handle_client(FILE *stream, worker_t *worker) {
       known ? allow_methods[routes[target].methods] : NULL, query_endpoint(target));
   }
   if (routes[request.endpoint].methods == METHODS_GET) {
-    if (request.have_content_length)
+    if (request.have_content_length) {
+      /* Finish reading the declared body before switching the socket stream to output. */
+      (void)discard_request_body(stream, request.content_length);
       return send_json_error(stream, 400, "invalid_request", "Bad Request");
+    }
     return handle_operational(stream, worker, request.endpoint);
   }
   started = YAP_V2_monotonic_microseconds();
